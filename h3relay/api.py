@@ -85,24 +85,9 @@ async def create_chain(request):
                       "queuePosition": _position(chain_id)})
 
     template_id = str(body.get("templateId") or "")
-    if template_id not in templates.BINDINGS:
-        return _json({"error": "template_unknown",
-                      "message": "this plugin only runs the built-in H3 templates"}, 409)
-    # Built in, but no continuation mode: 连拍 continues from the previous tail, and
-    # only the reference-to-video templates have a slot to put that tail into. Refuse
-    # here rather than let a caller invent a chain the app itself cannot produce.
-    if not templates.relay_capable(template_id):
-        return _json({"error": "template_no_relay",
-                      "message": "this template has no continuation mode; only the "
-                                 "reference-to-video templates can run a chain",
-                      "relayTemplates": list(templates.relay_supported())}, 409)
-    problems = templates.check(template_id)
-    if problems:
-        return _json({"error": "template_broken", "message": "; ".join(problems)}, 409)
-    expected = templates.digest(template_id)
-    given = str(body.get("templateHash") or "")
-    if given and given != expected:
-        return _json({"error": "template_mismatch", "need": expected, "have": given}, 409)
+    # Filled in below only when the chain leans on a bundled template. A caller that brings
+    # its own graphs has no digest to compare, and the record is still written with one.
+    expected = ""
 
     segments = body.get("segments")
     plan = body.get("plan")
@@ -131,7 +116,15 @@ async def create_chain(request):
             return _json({"error": "bad_plan",
                           "message": "segment %d seed is not a whole number" % number}, 400)
         references = [str(name) for name in (item.get("references") or []) if name]
-        for picture in references:
+        # A caller-built workflow: the phone renders each segment itself so its model,
+        # LoRA stack and advanced scalars survive the trip. Its pictures are already
+        # baked into that graph, so the list is informational and the checks below
+        # do not apply to it.
+        body_graph = item.get("graph")
+        if body_graph is not None and not isinstance(body_graph, dict):
+            return _json({"error": "bad_plan",
+                          "message": "segment %d graph is not an object" % number}, 400)
+        for picture in ([] if body_graph else references):
             if not _in_input(picture):
                 return _json({"error": "reference_missing",
                               "message": "%s is not in the server's input folder" % picture}, 400)
@@ -141,10 +134,38 @@ async def create_chain(request):
             "references": references,
             "seed": seed,
             "startImage": str(item.get("startImage") or "") or None,
+            "graph": body_graph or None,
         })
 
-    family = templates.BINDINGS[template_id]["family"]
-    if family == "refs" and not steps[0]["references"]:
+    # A caller that renders every segment itself needs nothing from the bundled
+    # templates: its graphs already carry the model, the LoRA stack and the pictures,
+    # and the tail goes into its own placeholder. Only a chain that leans on the
+    # built-in templates has to be checked against them.
+    graph_only = all(step.get("graph") for step in steps)
+    if not graph_only:
+        if template_id not in templates.BINDINGS:
+            return _json({"error": "template_unknown",
+                          "message": "this plugin only runs the built-in H3 templates"}, 409)
+        # Built in, but no continuation mode: 连拍 continues from the previous tail, and
+        # only the reference-to-video templates have a slot to put that tail into. Refuse
+        # here rather than let a caller invent a chain the app itself cannot produce.
+        if not templates.relay_capable(template_id):
+            return _json({"error": "template_no_relay",
+                          "message": "this template has no continuation mode; only the "
+                                     "reference-to-video templates can run a chain",
+                          "relayTemplates": list(templates.relay_supported())}, 409)
+        problems = templates.check(template_id)
+        if problems:
+            return _json({"error": "template_broken", "message": "; ".join(problems)}, 409)
+        expected = templates.digest(template_id)
+        given = str(body.get("templateHash") or "")
+        if given and given != expected:
+            return _json({"error": "template_mismatch", "need": expected, "have": given}, 409)
+
+    family = templates.BINDINGS[template_id]["family"] if template_id in templates.BINDINGS else None
+    # A segment that brought its own graph places its pictures itself, so the ceilings
+    # this plugin knows about the bundled template say nothing about it.
+    if family == "refs" and not steps[0]["graph"] and not steps[0]["references"]:
         return _json({"error": "bad_references",
                       "message": "the first segment needs at least one reference picture"}, 400)
     if family == "refs":
@@ -153,6 +174,8 @@ async def create_chain(request):
         # refused here, because finding out mid-chain costs a whole generated segment.
         slots = templates.ref_slot_count(template_id)
         for position, step in enumerate(steps):
+            if step.get("graph"):
+                continue
             needs = len(step["references"]) + (1 if position > 0 else 0)
             if needs > slots:
                 return _json({

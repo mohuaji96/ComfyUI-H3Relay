@@ -12,9 +12,40 @@ from . import templates
 
 SAFE_PREFIX = re.compile(r"[\\/:*?\"<>|\s]+")
 
+# Where the caller wants the previous segment's last frame, when it brings its own
+# graph. It cannot name a socket — that is the caller's template, not ours — so it
+# writes this string in the image slot and the real filename is swapped in at run time.
+TAIL_PLACEHOLDER = "h3relay_tail"
+
 
 class PlanError(ValueError):
     pass
+
+
+def inject_tail(body: dict, filename: str) -> dict:
+    """Puts the previous tail frame wherever the caller left `h3relay_tail`.
+
+    A caller-built graph carries its own model, LoRA stack and advanced scalars, none
+    of which this plugin can infer, so the opening picture is the only cell it must
+    fill. A graph with no placeholder is refused rather than run: the segment would
+    otherwise start from whatever the caller happened to leave in that socket.
+    """
+    graph = copy.deepcopy(body)
+    filled = 0
+    for node in graph.values():
+        if not isinstance(node, dict):
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        for key, value in list(inputs.items()):
+            if value == TAIL_PLACEHOLDER:
+                inputs[key] = filename
+                filled += 1
+    if not filled:
+        raise PlanError("the graph has no %s placeholder for the previous tail frame"
+                        % TAIL_PLACEHOLDER)
+    return graph
 
 
 def sanitize(raw: str, limit: int = 40) -> str:

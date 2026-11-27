@@ -1,3 +1,3 @@
 """Internals of the H3 Relay plugin: config, templates, storage, frames, runner, api."""
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"

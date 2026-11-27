@@ -10,6 +10,7 @@ A segment that fails stops the chain; everything already generated is kept.
 """
 
 import asyncio
+import copy
 import json
 import os
 import time
@@ -335,6 +336,19 @@ class Runner:
     def _graph_for(self, record: dict, index: int) -> dict:
         plan = record.get("plan") or []
         step = plan[index - 1] if len(plan) >= index else {}
+
+        # A caller that brought its own workflow already decided the model, the LoRA
+        # stack and every advanced scalar. Rebuilding from the bundled template would
+        # silently swap all three, so its graph runs as given and only the tail is ours.
+        brought = step.get("graph")
+        if isinstance(brought, dict) and brought:
+            if index == 1:
+                return copy.deepcopy(brought)
+            tail = record.get("tail")
+            if not tail:
+                raise graph.PlanError("the previous segment produced no tail frame")
+            return graph.inject_tail(brought, tail)
+
         start = step.get("startImage") if index == 1 else record.get("tail")
         if index > 1 and not start:
             raise graph.PlanError("the previous segment produced no tail frame")
