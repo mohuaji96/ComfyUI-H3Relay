@@ -35,12 +35,29 @@ def _path(chain_id: str) -> str:
 
 
 def save(record: dict) -> dict:
+    """Writes the record and returns it; raises if the bytes did not reach the disk.
+
+    Flushed and fsynced before the rename: without that a power cut can leave a file
+    that exists, has the right name, and is empty — the chain would look like it never
+    recorded the segment it is actually running.
+    """
     record["updatedAt"] = int(time.time() * 1000)
     path = _path(record["chainId"])
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as handle:
         json.dump(record, handle, ensure_ascii=False, indent=2)
+        handle.flush()
+        os.fsync(handle.fileno())
     os.replace(tmp, path)
+    try:
+        # The rename itself has to reach the disk too, or the old file comes back.
+        folder = os.open(config.CHAINS_PATH, os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+    except (AttributeError, OSError):
+        pass  # Windows cannot fsync a directory; the file sync above is all there is.
     return record
 
 
@@ -103,12 +120,17 @@ def new_record(chain_id: str, template_id: str, template_hash: str, plan: list[d
     }
 
 
-def summary(record: dict) -> dict:
-    """The short form the phone reads on reconnect: where it got to, and why it stopped."""
+def summary(record: dict, with_segments: bool = False) -> dict:
+    """The short form the phone reads on reconnect: where it got to, and why it stopped.
+
+    `with_segments` is off by default: a list of fifty chains each carrying every
+    segment is megabytes of JSON for a progress bar that reads six numbers. The single
+    chain route turns it on for callers that do want the rows.
+    """
     segs = record.get("segs") or []
     done = sum(1 for seg in segs if seg.get("state") == "done")
     failed = next((seg for seg in segs if seg.get("state") == "failed"), None)
-    return {
+    body = {
         "chainId": record.get("chainId"),
         "prefix": _chain_name(record),
         "state": record.get("state"),
@@ -119,14 +141,19 @@ def summary(record: dict) -> dict:
         # A pause asked for while a segment is still generating: the chain keeps
         # running until that segment's video is in, then stops by itself.
         "pauseRequested": bool(record.get("pauseRequested")),
+        # A stop asked for while a segment is still generating: the chain stops once
+        # that segment is in and kept, rather than throwing away minutes of work.
+        "stopRequested": bool(record.get("stopRequested")),
         "templateId": record.get("templateId"),
         "claimed": bool(record.get("claimed")),
         "error": record.get("error"),
         "failedAt": failed.get("index") if failed else None,
         "startedAt": record.get("createdAt"),
         "updatedAt": record.get("updatedAt"),
-        "segments": segs,
     }
+    if with_segments:
+        body["segments"] = segs
+    return body
 
 
 def _chain_name(record: dict) -> str:

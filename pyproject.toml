@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-h3relay"
 description = "Runs H3 continuation chains on the server, so the phone can be closed while they finish."
-version = "1.1.1"
+version = "1.2.0"
 dependencies = []
 
 [tool.comfy]

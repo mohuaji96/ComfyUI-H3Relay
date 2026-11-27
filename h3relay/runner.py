@@ -13,6 +13,7 @@ import asyncio
 import copy
 import json
 import os
+import shutil
 import time
 import uuid
 
@@ -21,6 +22,15 @@ from . import config, frame, graph, store, templates
 POLL_SECONDS = 2.0
 LOST_GRACE_SECONDS = 20.0
 DEFAULT_SEGMENT_TIMEOUT = 3600.0
+# How long the queue may stay unreadable before a segment counts as lost. Answering
+# "still running" to a broken queue made the loop wait out the whole segment timeout
+# with nothing on the card.
+UNREADABLE_GRACE_SECONDS = 90.0
+# Resubmitting the same segment twice is a sign that something is wrong with this
+# server, not with the segment: stop and say so instead of burning the card.
+MAX_RESUBMITS = 2
+# A segment needs room for a video plus the tail it will cut out of it.
+MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024
 
 
 def _timeout_seconds(record: dict) -> float:
@@ -51,12 +61,17 @@ def _history(prompt_id: str):
     return entry
 
 
-def _live(prompt_id: str) -> bool:
-    """Still queued or currently running."""
+def _live(prompt_id: str) -> bool | None:
+    """Still queued or currently running; None when the queue cannot be read.
+
+    The three answers are not the same thing. Answering "yes" to a broken queue left
+    the loop waiting out an hour of nothing; answering "no" would resubmit a segment
+    that is still on the card. Unknown has to stay unknown.
+    """
     try:
         running, queued = _queue().get_current_queue_volatile()
     except Exception:
-        return True
+        return None
     for item in list(running) + list(queued):
         try:
             if item[1] == prompt_id:
@@ -64,6 +79,13 @@ def _live(prompt_id: str) -> bool:
         except (TypeError, IndexError):
             continue
     return False
+
+
+def _free_bytes() -> int:
+    try:
+        return shutil.disk_usage(config.output_dir()).free
+    except Exception:
+        return -1
 
 
 def _status(entry: dict) -> str:
@@ -106,12 +128,17 @@ def _absolute(item: dict) -> str:
     return os.path.join(folder, item.get("subfolder") or "", item["filename"])
 
 
-async def submit(prompt: dict) -> str:
-    """Hand one segment to ComfyUI's own queue, exactly as its /prompt route does."""
+async def submit(prompt: dict, prompt_id: str | None = None) -> str:
+    """Hand one segment to ComfyUI's own queue, exactly as its /prompt route does.
+
+    The id can be decided by the caller so it can be written down *before* the queue
+    sees the graph: a crash between the two then leaves a record that can be checked
+    against the queue instead of a segment nobody can account for.
+    """
     import execution  # type: ignore
 
     server = _server()
-    prompt_id = str(uuid.uuid4())
+    prompt_id = prompt_id or str(uuid.uuid4())
     # The third argument is the partial-execution filter; ComfyUI has no default for
     # it, and calling with two arguments raises before anything reaches the queue.
     valid = await execution.validate_prompt(prompt_id, prompt, None)
@@ -131,6 +158,7 @@ class Runner:
         self.active: str | None = None
         self._task: asyncio.Task | None = None
         self._loaded = False
+        self._resumed = False
 
     # -- bookkeeping -------------------------------------------------------
     def load(self) -> None:
@@ -139,6 +167,44 @@ class Runner:
         for record in store.all_records():
             self.records[record["chainId"]] = record
         self._loaded = True
+
+    def resume_all(self) -> None:
+        """Picks up the chains that were unfinished when this process last stopped.
+
+        Nothing was running on the GPU while the process was down, so a chain recorded
+        as running goes back to queued and the segment that was in flight keeps its
+        prompt id: the loop then waits on the real prompt if it is still in ComfyUI's
+        queue, and resubmits it otherwise. Without this the chain stayed "running"
+        forever with nobody driving it.
+        """
+        import logging
+
+        self.load()
+        recovered = []
+        for record in self.records.values():
+            if record.get("state") not in (store.RUNNING, store.QUEUED):
+                continue
+            record["state"] = store.QUEUED
+            for seg in record.get("segs") or []:
+                if seg.get("state") in ("running", "extracting", "submitting"):
+                    seg["state"] = "queued"
+            self._save(record)
+            recovered.append(record["chainId"])
+        if recovered:
+            logging.getLogger("h3relay").info("resuming %d chain(s): %s",
+                                              len(recovered), ", ".join(recovered))
+            self.ensure_started()
+
+    def resume_once(self) -> None:
+        """Picks unfinished chains up the first time anyone is listening.
+
+        [resume_all] has to run inside a loop; routes are registered before ComfyUI's
+        loop exists, so the first request is the other place it can happen.
+        """
+        if self._resumed:
+            return
+        self._resumed = True
+        self.resume_all()
 
     def ensure_started(self) -> None:
         self.load()
@@ -155,12 +221,31 @@ class Runner:
         return sorted(self.records.values(), key=lambda item: item.get("createdAt") or 0)
 
     def add(self, record: dict) -> dict:
+        """Stores the chain, on disk first and in memory only once the write landed.
+
+        The other order leaves a chain the loop will happily run while no copy of it
+        exists on disk: after a restart it is gone, and the phone is polling an id
+        that no longer answers.
+        """
         self.load()
+        store.save(record)
         self.records[record["chainId"]] = record
-        return store.save(record)
+        return record
 
     def _save(self, record: dict) -> dict:
-        return store.save(record)
+        """Writes the record. A disk that refuses the write must not kill the chain.
+
+        The copy in memory is still the best record this process has, so the run keeps
+        going; the failure is logged because a restart would then lose that progress.
+        """
+        try:
+            return store.save(record)
+        except Exception:
+            import logging
+
+            logging.getLogger("h3relay").exception("could not save chain %s",
+                                                   record.get("chainId"))
+            return record
 
     # -- control -----------------------------------------------------------
     def pause(self, chain_id: str) -> dict | None:
@@ -197,6 +282,15 @@ class Runner:
         return any(seg.get("state") == "running" for seg in record.get("segs") or [])
 
     def stop(self, chain_id: str, cancel_current: bool = False) -> dict | None:
+        """Stops the chain. Two shapes, because stopping is two different things.
+
+        Soft (the default): the segment already on the GPU is allowed to finish and is
+        kept, and only the ones after it are dropped. Throwing away several minutes of
+        generation to save a few seconds is the wrong trade for a button the phone
+        offers as "stop when this one is done".
+
+        Hard (`cancelCurrent`): interrupt the prompt now and discard it.
+        """
         record = self.get(chain_id)
         if not record:
             return None
@@ -205,12 +299,17 @@ class Runner:
             # by the phone" would erase the only copy of why it failed.
             return record
         record["pauseRequested"] = False
+        prompt_id = self._current_prompt(record)
+        busy = bool(prompt_id) and self._generating(record)
+        if busy and not cancel_current:
+            record["stopRequested"] = True
+            return self._save(record)
+        record["stopRequested"] = False
         record["state"] = store.STOPPED
         record["error"] = "stopped by the phone"
         for seg in record["segs"]:
-            if seg.get("state") in ("pending", "running", "extracting"):
+            if seg.get("state") in ("pending", "running", "extracting", "submitting", "queued"):
                 seg["state"] = "stopped"
-        prompt_id = self._current_prompt(record)
         if prompt_id and cancel_current:
             self._cancel(prompt_id)
         return self._save(record)
@@ -263,6 +362,10 @@ class Runner:
         while True:
             if record["state"] == store.STOPPED:
                 return
+            if record.get("stopRequested"):
+                # Asked to stop while nothing was on the card: nothing more goes out.
+                self._settle_stop(record)
+                return
             if record["state"] == store.PAUSED:
                 return
             index = record.get("currentSegment") or 1
@@ -278,12 +381,28 @@ class Runner:
                 self._save(record)
                 continue
 
+            if not self._has_room(record, seg):
+                return
+
             try:
                 if not seg.get("promptId"):
                     prompt = self._graph_for(record, index)
-                    seg["promptId"] = await submit(prompt)
+                    prompt_id = str(uuid.uuid4())
+                    # Written down before the queue can see the graph. If this process
+                    # dies in between, the next start finds an id it can look up
+                    # instead of a segment that may or may not be running.
+                    seg["promptId"] = prompt_id
+                    seg["state"] = "submitting"
+                    self._save(record)
+                    seg["promptId"] = await submit(prompt, prompt_id)
                     seg["state"] = "running"
                     seg["startedAt"] = int(time.time() * 1000)
+                    seg["lostCount"] = 0
+                    self._save(record)
+                elif seg.get("state") != "running":
+                    # Resumed from disk: the prompt may still be in the queue, so the
+                    # row has to look like it is being waited on.
+                    seg["state"] = "running"
                     self._save(record)
             except graph.PlanError as error:
                 self._fail(record, seg, "plan: %s" % error)
@@ -304,7 +423,13 @@ class Runner:
             if outcome == "lost":
                 # The graph never appeared and is not running: resubmitting this
                 # segment is safe, because it starts from the previous segment's
-                # tail, which is already on disk.
+                # tail, which is already on disk. Twice is enough — past that the
+                # queue itself is the problem and repeating it only burns the card.
+                seg["lostCount"] = int(seg.get("lostCount") or 0) + 1
+                if seg["lostCount"] > MAX_RESUBMITS:
+                    self._fail(record, seg,
+                               "the server lost this segment %d times in a row" % seg["lostCount"])
+                    return
                 seg["promptId"] = None
                 seg["note"] = "resubmitted after the server lost it"
                 self._save(record)
@@ -321,17 +446,48 @@ class Runner:
                 return
 
             try:
-                self._finish_segment(record, seg, index)
+                await self._finish_segment(record, seg, index)
             except frame.FrameError as error:
                 self._fail(record, seg, "tail frame: %s" % error)
                 return
+            # The last segment finishing is the end of the chain. Checking the pause
+            # request first left a chain that could never reach "done" as long as one
+            # had been asked for while it was running.
+            if index >= record["segments"]:
+                record["currentSegment"] = record["segments"]
+                record["state"] = store.DONE
+                record["stopRequested"] = False
+                self._save(record)
+                return
             record["currentSegment"] = index + 1
+            if record.get("stopRequested"):
+                self._settle_stop(record)
+                return
             if record.get("pauseRequested"):
                 record["pauseRequested"] = False
                 record["state"] = store.PAUSED
                 self._save(record)
                 return
             self._save(record)
+
+    def _has_room(self, record: dict, seg: dict) -> bool:
+        """True when the output disk can take another segment."""
+        free = _free_bytes()
+        if free < 0 or free >= MIN_FREE_BYTES:
+            return True
+        self._fail(record, seg, "only %d MB left on the output disk; the segment was not started"
+                   % max(0, free // (1024 * 1024)))
+        return False
+
+    def _settle_stop(self, record: dict) -> None:
+        """Turns a soft stop into a stopped chain, keeping what already finished."""
+        record["stopRequested"] = False
+        record["state"] = store.STOPPED
+        record["error"] = "stopped by the phone"
+        for seg in record["segs"]:
+            if seg.get("state") in ("pending", "running", "extracting", "submitting", "queued"):
+                seg["state"] = "stopped"
+        self._save(record)
 
     def _graph_for(self, record: dict, index: int) -> dict:
         plan = record.get("plan") or []
@@ -342,12 +498,15 @@ class Runner:
         # silently swap all three, so its graph runs as given and only the tail is ours.
         brought = step.get("graph")
         if isinstance(brought, dict) and brought:
+            # The files are still named by the chain, not by whatever prefix happened to
+            # be in the caller's graph: the record and the folder have to agree.
+            prefix = graph.segment_prefix(record.get("numbering") or {}, index)
             if index == 1:
-                return copy.deepcopy(brought)
+                return graph.apply_prefix(brought, prefix)
             tail = record.get("tail")
             if not tail:
                 raise graph.PlanError("the previous segment produced no tail frame")
-            return graph.inject_tail(brought, tail)
+            return graph.inject_tail(graph.apply_prefix(brought, prefix), tail)
 
         start = step.get("startImage") if index == 1 else record.get("tail")
         if index > 1 and not start:
@@ -370,15 +529,26 @@ class Runner:
         timeout = _timeout_seconds(record)
         began = time.monotonic()
         missing_since = None
+        unreadable_since = None
         while True:
             if record["state"] == store.STOPPED:
                 return None
             entry = _history(prompt_id)
             if entry is not None:
                 return "success" if _status(entry) == "success" else "error"
-            if _live(prompt_id):
+            live = _live(prompt_id)
+            if live is None:
+                # The queue cannot be read at all. That is neither "running" nor
+                # "lost": hold the missing timer, and give up only after a while.
                 missing_since = None
+                unreadable_since = unreadable_since or time.monotonic()
+                if time.monotonic() - unreadable_since > UNREADABLE_GRACE_SECONDS:
+                    return "lost"
+            elif live:
+                missing_since = None
+                unreadable_since = None
             else:
+                unreadable_since = None
                 missing_since = missing_since or time.monotonic()
                 if time.monotonic() - missing_since > LOST_GRACE_SECONDS:
                     return "lost"
@@ -399,7 +569,7 @@ class Runner:
                 return "%s: %s" % (node, str(text).strip()[:300])
         return "the segment failed"
 
-    def _finish_segment(self, record: dict, seg: dict, index: int) -> None:
+    async def _finish_segment(self, record: dict, seg: dict, index: int) -> None:
         entry = _history(seg.get("promptId") or "") or {}
         video = _video_of(entry)
         if video is None:
@@ -411,7 +581,13 @@ class Runner:
         if index < record["segments"]:
             name = "h3_tail_%s_%02d.png" % (record["chainId"], index)
             target = os.path.join(config.input_dir(), name)
-            seg["tail"] = frame.extract_tail(absolute, target)
+            # Cutting the tail shells out to ffmpeg and can take minutes on a long
+            # clip. Run off the event loop: this thread also serves every HTTP route,
+            # and the phone polls it every two seconds.
+            seg["state"] = "extracting"
+            self._save(record)
+            seg["tail"] = await asyncio.to_thread(frame.extract_tail, absolute, target)
+            seg["state"] = "done"
             record["tail"] = name
 
     def _fail(self, record: dict, seg: dict, message: str) -> None:

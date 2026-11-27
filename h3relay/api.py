@@ -7,6 +7,8 @@ plugin's own `enabled` switch and the template allow-list — a chain can only e
 run one of the four built-in graphs, with the tail handed forward.
 """
 
+import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -30,6 +32,12 @@ def _off(request):
     if not config.enabled():
         return _json({"error": "disabled", "message": "the plugin is switched off in its config file"}, 403)
     return None
+
+
+def _plan_digest(steps: list[dict]) -> str:
+    """A fingerprint of what the chain will generate, for telling a retry from a clash."""
+    body = json.dumps(steps, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(body).hexdigest()
 
 
 def _info() -> dict:
@@ -59,6 +67,9 @@ def _info() -> dict:
 
 async def info(request):
     try:
+        # Inside the loop, on the route every client calls first: the place a chain left
+        # unfinished by a restart is picked back up even if startup had no loop to use.
+        runner.RUNNER.resume_once()
         return _json(_info())
     except Exception as error:
         LOGGER.exception("info failed")
@@ -77,12 +88,6 @@ async def create_chain(request):
     chain_id = str(body.get("chainId") or "")
     if not store.valid_id(chain_id):
         return _json({"error": "bad_chain_id", "message": "chainId must be 1-64 safe characters"}, 400)
-
-    existing = runner.RUNNER.get(chain_id)
-    if existing:
-        # Same chain, sent twice: the running one wins, never a second copy.
-        return _json({"accepted": True, "chainId": chain_id, "duplicate": True,
-                      "queuePosition": _position(chain_id)})
 
     template_id = str(body.get("templateId") or "")
     # Filled in below only when the chain leans on a bundled template. A caller that brings
@@ -128,6 +133,13 @@ async def create_chain(request):
             if not _in_input(picture):
                 return _json({"error": "reference_missing",
                               "message": "%s is not in the server's input folder" % picture}, 400)
+        # A caller-built graph is checked here, at acceptance, not when its turn comes:
+        # a graph that will be refused at segment five must not cost four segments first.
+        if body_graph:
+            problems = graph.precheck(body_graph, number)
+            if problems:
+                return _json({"error": "graph_broken",
+                              "message": "segment %d: %s" % (number, "; ".join(problems))}, 400)
         steps.append({
             "prompt": prompt,
             "params": params,
@@ -136,6 +148,20 @@ async def create_chain(request):
             "startImage": str(item.get("startImage") or "") or None,
             "graph": body_graph or None,
         })
+
+    # The same chain sent twice is one chain. Answered here, after the plan is read, so
+    # the reply carries the same project, segment count and queue place the first call
+    # got — a client that lost the first answer must be able to carry on from this one.
+    existing = runner.RUNNER.get(chain_id)
+    if existing:
+        if existing.get("planHash") and existing["planHash"] != _plan_digest(steps):
+            return _json({"error": "duplicate_mismatch",
+                          "message": "chainId %s is already used by a different plan" % chain_id}, 409)
+        return _json({"accepted": True, "chainId": chain_id, "duplicate": True,
+                      "templates": existing.get("templateHash") or "",
+                      "project": store._chain_name(existing),
+                      "segments": existing.get("segments") or len(steps),
+                      "queuePosition": _position(chain_id)})
 
     # A caller that renders every segment itself needs nothing from the bundled
     # templates: its graphs already carry the model, the LoRA stack and the pictures,
@@ -212,7 +238,15 @@ async def create_chain(request):
     record = store.new_record(
         chain_id, template_id, expected, steps, numbering, body.get("policy") or {},
     )
-    runner.RUNNER.add(record)
+    record["planHash"] = _plan_digest(steps)
+    try:
+        runner.RUNNER.add(record)
+    except Exception as error:
+        # Nothing reached the disk, so nothing may start: a chain the loop runs without
+        # a record would vanish on restart while the phone keeps polling its id.
+        LOGGER.exception("could not store chain %s", chain_id)
+        return _json({"error": "store_failed",
+                      "message": "the chain could not be written to disk: %s" % error}, 500)
     runner.RUNNER.ensure_started()
     LOGGER.info("chain %s accepted: %s x%d", chain_id, template_id, segments)
     return _json({"accepted": True, "chainId": chain_id, "templates": expected,
@@ -262,14 +296,31 @@ async def chain_status(request):
     record = runner.RUNNER.get(request.match_info.get("chain_id", ""))
     if not record:
         return _json({"error": "unknown_chain"}, 404)
-    return _json(store.summary(record))
+    # The one route that carries the rows: a caller that asked for this chain by id
+    # wants its segments, while the list route must not ship fifty of them.
+    return _json(store.summary(record, with_segments=True))
 
 
 async def chain_list(request):
     off = _off(request)
     if off:
         return off
-    return _json({"chains": [store.summary(record) for record in runner.RUNNER.ordered()]})
+    try:
+        limit = int(request.query.get("limit") or 50)
+        offset = int(request.query.get("offset") or 0)
+    except ValueError:
+        return _json({"error": "bad_page", "message": "limit and offset must be whole numbers"}, 400)
+    limit = max(1, min(200, limit))
+    offset = max(0, offset)
+    records = runner.RUNNER.ordered()
+    page = records[offset:offset + limit]
+    return _json({
+        "chains": [store.summary(record) for record in page],
+        "total": len(records),
+        "offset": offset,
+        "limit": limit,
+        "more": offset + len(page) < len(records),
+    })
 
 
 async def _control(request, action: str):
@@ -340,3 +391,16 @@ def register_routes() -> None:
     routes.post("/h3relay/chain/{chain_id}/{action}")(chain_control)
     REGISTERED = True
     runner.RUNNER.load()
+    # Chains recorded as unfinished were driving nothing while ComfyUI was down. Resumed
+    # a few seconds after startup when there is already a loop, and otherwise on the first
+    # request (see `resume_once`): the routes are registered during import, which is
+    # earlier than the loop ComfyUI will run them on.
+    loop = None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = getattr(PromptServer.instance, "loop", None)
+    if loop is not None:
+        loop.call_later(5.0, runner.RUNNER.resume_once)
+    else:
+        LOGGER.info("no loop at startup; the first request will resume unfinished chains")

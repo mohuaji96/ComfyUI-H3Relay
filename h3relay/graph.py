@@ -22,6 +22,65 @@ class PlanError(ValueError):
     pass
 
 
+def output_nodes(body: dict) -> list[dict]:
+    """Nodes that write a file, picked by the one input every saver has."""
+    found = []
+    for node in body.values():
+        if not isinstance(node, dict):
+            continue
+        inputs = node.get("inputs")
+        if isinstance(inputs, dict) and "filename_prefix" in inputs:
+            found.append(node)
+    return found
+
+
+def apply_prefix(body: dict, prefix: str) -> dict:
+    """Puts the chain's own prefix on every saver, the way the template path does.
+
+    A caller-built graph keeps whatever prefix that caller left in it, so its files
+    would be named after someone else's chain while the record says otherwise. The
+    number is not appended here — `segment_prefix` already carries it.
+    """
+    graph = copy.deepcopy(body)
+    for node in output_nodes(graph):
+        node["inputs"]["filename_prefix"] = prefix
+    return graph
+
+
+def precheck(body: dict, index: int) -> list[str]:
+    """Reasons this graph cannot be run as segment [index]; empty when it can.
+
+    Checked when the chain is accepted rather than when the segment comes up: a graph
+    that will be refused at segment five should not cost four segments first.
+    """
+    problems = []
+    if not isinstance(body, dict) or not body:
+        return ["the graph is empty"]
+    for node_id, node in body.items():
+        if not isinstance(node, dict):
+            problems.append("node %s is not an object" % node_id)
+            continue
+        if not isinstance(node.get("class_type"), str) or not node.get("class_type"):
+            problems.append("node %s has no class_type" % node_id)
+        if not isinstance(node.get("inputs"), dict):
+            problems.append("node %s has no inputs" % node_id)
+        if len(problems) >= 3:
+            return problems
+    if not output_nodes(body):
+        problems.append("no node writes a file, so the segment would produce nothing")
+    if index > 1:
+        slots = [
+            node["inputs"].get(key)
+            for node in body.values()
+            if isinstance(node, dict) and isinstance(node.get("inputs"), dict)
+            for key in node["inputs"]
+        ]
+        if TAIL_PLACEHOLDER not in slots:
+            problems.append("segment %d has no %s slot for the previous tail frame"
+                            % (index, TAIL_PLACEHOLDER))
+    return problems
+
+
 def inject_tail(body: dict, filename: str) -> dict:
     """Puts the previous tail frame wherever the caller left `h3relay_tail`.
 

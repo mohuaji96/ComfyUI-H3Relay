@@ -176,6 +176,9 @@ def check_no_token() -> None:
     class Bare:
         headers = {}
         match_info = {}
+        # A page-less call: the list route reads its paging off the query string, so the
+        # stand-in has to answer for it the way aiohttp's MultiDict does.
+        query = {}
 
         async def json(self):
             return {}
