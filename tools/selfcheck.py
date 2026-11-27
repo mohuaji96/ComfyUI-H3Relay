@@ -1,0 +1,488 @@
+"""Offline checks for the plugin — no ComfyUI process, no GPU, no files written.
+
+Run from anywhere:  python tools/selfcheck.py
+It proves four things per template: every mapped cell exists, the values land in
+those cells, the tail frame takes the right socket on the second segment, and no
+unused reference socket survives to send a template's sample picture along.
+"""
+
+import asyncio
+import importlib.util
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PLUGIN = os.path.dirname(HERE)
+PKG = os.path.join(PLUGIN, "h3relay")
+sys.path.insert(0, PLUGIN)
+
+_spec = importlib.util.spec_from_file_location(
+    "h3relay", os.path.join(PKG, "__init__.py"), submodule_search_locations=[PKG]
+)
+_module = importlib.util.module_from_spec(_spec)
+sys.modules["h3relay"] = _module
+_spec.loader.exec_module(_module)
+
+from h3relay import graph, templates  # noqa: E402
+
+PARAMS = {"width": 1008, "height": 608, "seconds": 5, "steps": 8, "fps": 24}
+PROMPT = "a test prompt"
+FAILURES: list[str] = []
+
+
+def expect(condition: bool, message: str) -> None:
+    if not condition:
+        FAILURES.append(message)
+
+
+def cell(doc: dict, path) -> object:
+    node = doc.get(path[0]) or {}
+    return (node.get("inputs") or {}).get(path[1])
+
+
+def check_template(template_id: str) -> None:
+    binding = templates.BINDINGS[template_id]
+    problems = templates.check(template_id)
+    expect(not problems, "%s: %s" % (template_id, "; ".join(problems)))
+    if problems:
+        return
+
+    print("  %-26s digest %s  family %s" % (template_id, templates.digest(template_id), binding["family"]))
+
+    refs = ["ref-a.png", "ref-b.png"] if binding["family"] == "refs" else None
+
+    first = graph.build(template_id, PROMPT, PARAMS, 12345, "h3_seq_01", "start.png", refs or [], 1)
+    expect(cell(first, binding["prompt"]) == PROMPT, "%s: prompt not written" % template_id)
+    expect(cell(first, binding["seed"]) == 12345, "%s: seed not written" % template_id)
+    expect(cell(first, binding["prefix"]) == "h3_seq_01", "%s: prefix not written" % template_id)
+    expect(cell(first, binding["duration"]) == 5.0, "%s: seconds not written" % template_id)
+    expect(cell(first, binding["steps"]) == 8, "%s: steps not written" % template_id)
+    core = first[binding["core"]]["inputs"]
+    expect(core.get("width") == 1008 and core.get("height") == 608,
+           "%s: exact size did not reach the core" % template_id)
+
+    # A chain carries words and pictures, never a recording. A leftover audio socket
+    # points at a `{{audio}}` placeholder, which the server rejects — and then the
+    # video node is skipped and the segment ends with no video at all.
+    expect(not [key for key in core if key.startswith("ref_audios.")],
+           "%s: reference audio sockets survived into the graph" % template_id)
+    expect("{{" not in json.dumps(first, ensure_ascii=False),
+           "%s: an unfilled placeholder survived into the graph" % template_id)
+    expect(not [node for node in first.values()
+                if node.get("class_type") in ("VHS_LoadAudioUpload",)],
+           "%s: an audio loader survived into the graph" % template_id)
+
+    if binding["family"] in ("frames", "guide"):
+        loader = templates.entry_loader(binding, first)
+        expect(bool(loader), "%s: no start loader" % template_id)
+        if loader:
+            expect(first[loader]["inputs"]["image"] == "start.png",
+                   "%s: start image not attached" % template_id)
+    else:
+        live = [key for key in core if key.startswith("ref_images.ref_image_")]
+        expect(len(live) == len(refs), "%s: %d reference sockets left, expected %d"
+               % (template_id, len(live), len(refs)))
+
+    second = graph.build(template_id, PROMPT, PARAMS, 12346, "h3_seq_02", "tail.png", refs or [], 2)
+    if binding["family"] in ("frames", "guide"):
+        loader = templates.entry_loader(binding, second)
+        expect(bool(loader) and second[loader]["inputs"]["image"] == "tail.png",
+               "%s: tail did not replace the start image" % template_id)
+    else:
+        core2 = second[binding["core"]]["inputs"]
+        live = sorted(key for key in core2 if key.startswith("ref_images.ref_image_"))
+        expect(len(live) == len(refs) + 1,
+               "%s: tail was not appended as a reference" % template_id)
+        images = []
+        for key in live:
+            link = core2[key]
+            images.append(second[str(link[0])]["inputs"]["image"])
+        expect(images[-1] == "tail.png", "%s: the appended reference is not the tail" % template_id)
+        expect(images[:len(refs)] == refs, "%s: user references lost their order" % template_id)
+
+
+def check_numbering() -> None:
+    expect(graph.segment_prefix({"auto": True, "prefix": "h3_seq"}, 1) == "h3_seq_01", "numbering 1")
+    expect(graph.segment_prefix({"auto": True, "prefix": "h3_seq"}, 12) == "h3_seq_12", "numbering 12")
+    expect(graph.segment_prefix({"auto": False, "prefix": "run7"}, 3) == "run7", "numbering off")
+    expect(graph.segment_prefix({"auto": True}, 2) == "h3_seq_02", "numbering default base")
+    expect(graph.segment_prefix({"auto": True, "prefix": "a/b c"}, 1) == "a_b_c_01", "numbering sanitized")
+
+
+def check_no_deletion() -> None:
+    """The plugin must not be able to remove a file: that promise is in the design."""
+    banned = re.compile(r"\bos\.remove\b|\bos\.unlink\b|\bshutil\.rmtree\b|\bos\.rmdir\b")
+    for root, _dirs, files in os.walk(PLUGIN):
+        if "tools" in root:
+            continue
+        for name in files:
+            if not name.endswith(".py"):
+                continue
+            path = os.path.join(root, name)
+            with open(path, "r", encoding="utf-8") as handle:
+                text = handle.read()
+            match = banned.search(text)
+            expect(match is None, "deletion call in %s: %s" % (name, match.group(0) if match else ""))
+
+
+def check_panel() -> None:
+    """The sidebar panel is optional to ComfyUI, so its absence must be caught here."""
+    init_path = os.path.join(PLUGIN, "__init__.py")
+    with open(init_path, "r", encoding="utf-8") as handle:
+        init_text = handle.read()
+    expect('WEB_DIRECTORY = "./web"' in init_text, "__init__.py does not export the web folder")
+
+    panel_path = os.path.join(PLUGIN, "web", "h3relay_panel.js")
+    icon_path = os.path.join(PLUGIN, "web", "icons", "relay.svg")
+    expect(os.path.isfile(panel_path), "web/h3relay_panel.js is missing")
+    expect(os.path.isfile(icon_path), "web/icons/relay.svg is missing")
+    if not os.path.isfile(panel_path):
+        return
+    with open(panel_path, "r", encoding="utf-8") as handle:
+        panel = handle.read()
+    expect("registerSidebarTab" in panel, "the panel never registers a sidebar tab")
+    expect("/h3relay/chains" in panel, "the panel does not read the chain list")
+    expect("/h3relay/info" in panel, "the panel does not read the plugin info")
+    # Everything the panel shows comes from the chain records, so it must be written
+    # as text. innerHTML anywhere would make a prompt or a filename able to inject.
+    expect("innerHTML" not in panel, "the panel uses innerHTML")
+    # The token is gone everywhere; a leftover field or header would mean half a change.
+    expect("X-H3Relay-Token" not in panel, "the panel still sends a token")
+    expect("h3relay.token" not in panel, "the panel still stores a token")
+    expect("h3r-token" not in panel, "the panel still has a token box")
+
+
+def check_no_token() -> None:
+    """The plugin must answer without any credential: there is no token any more."""
+    for name in ("api.py", "config.py"):
+        with open(os.path.join(PKG, name), "r", encoding="utf-8") as handle:
+            text = handle.read()
+        expect("TOKEN_HEADER" not in text, "%s still declares a token header" % name)
+        expect("accepts(" not in text, "%s still checks a token" % name)
+
+    try:
+        from h3relay import api, config
+    except ImportError:
+        print("  skipped: run this with ComfyUI's own python to exercise the routes")
+        return
+
+    expect("token" not in config.load(), "the config still carries a token")
+    expect("panelOpen" not in config.load(), "the config still carries the old sidebar switch")
+
+    class Bare:
+        headers = {}
+        match_info = {}
+
+        async def json(self):
+            return {}
+
+    listed = asyncio.run(api.chain_list(Bare()))
+    expect(listed.status == 200, "the chain list needs a credential (%s)" % listed.status)
+
+    # A request with no header must reach the template gate, not a credential gate.
+    class Submitter:
+        headers = {}
+
+        async def json(self):
+            return {"chainId": "selfcheck-open", "templateId": "ttv_h3_mobile_frames",
+                    "segments": 1, "prompts": ["a"], "params": {}, "numbering": {}, "policy": {}}
+
+    gate = asyncio.run(api.create_chain(Submitter()))
+    expect(gate.status == 409, "a headerless submission did not reach the template gate (%s)" % gate.status)
+
+
+def check_relay_gate() -> None:
+    """Only the reference-to-video templates may carry a chain."""
+    relay = set(templates.relay_supported())
+    expect(relay == {"itv_h3_mobile_r2v", "itv_h3_mobile_r2v_turbo"},
+           "relay templates drifted: %s" % sorted(relay))
+    expect(not templates.relay_capable("ttv_h3_mobile_frames"), "frames template accepts a chain")
+    expect(not templates.relay_capable("itv_h3_mobile_guide_turbo"), "guide template accepts a chain")
+    expect(not templates.relay_capable("no_such_template"), "unknown template reported as chainable")
+
+    try:
+        from h3relay import api
+    except ImportError:
+        print("  skipped: run this with ComfyUI's own python to exercise the submission gate")
+        return
+
+    class FakeRequest:
+        headers = {}
+
+        def __init__(self, body):
+            self._body = body
+
+        async def json(self):
+            return self._body
+
+    body = {
+        "chainId": "selfcheck-gate",
+        "templateId": "ttv_h3_mobile_frames",
+        "segments": 2,
+        "prompts": ["a", "b"],
+        "params": {},
+        "numbering": {},
+        "policy": {},
+    }
+    response = asyncio.run(api.create_chain(FakeRequest(body)))
+    expect(response.status == 409, "a chain on a non-relay template was accepted (%s)" % response.status)
+    payload = json.loads(response.text)
+    expect(payload.get("error") == "template_no_relay",
+           "wrong error for a non-relay template: %s" % payload.get("error"))
+    expect(set(payload.get("relayTemplates") or []) == relay,
+           "the refusal does not list the templates that can relay")
+
+
+def check_routes() -> None:
+    """Register the routes against a stand-in server and inspect what was mounted."""
+    try:
+        import aiohttp  # noqa: F401
+    except ImportError:
+        print("  skipped: run this with ComfyUI's own python to check the routes")
+        return
+
+    import types
+
+    class FakeRoutes:
+        def __init__(self) -> None:
+            self.paths: list[tuple[str, str]] = []
+
+        def get(self, path):
+            def decorate(handler):
+                self.paths.append(("GET", path))
+                return handler
+
+            return decorate
+
+        def post(self, path):
+            def decorate(handler):
+                self.paths.append(("POST", path))
+                return handler
+
+            return decorate
+
+    instance = type("Instance", (), {"routes": FakeRoutes()})()
+    server = types.ModuleType("server")
+    server.PromptServer = type("PromptServer", (), {"instance": instance})
+    sys.modules["server"] = server
+
+    from h3relay import api
+
+    api.register_routes()
+    mounted = instance.routes.paths
+    for method, path in mounted:
+        print("  %-4s %s" % (method, path))
+    expect(len(mounted) == 7, "expected 7 routes, got %d" % len(mounted))
+    expect(not any("panel" in path for _method, path in mounted),
+           "a sidebar-only route survived; there is one surface now")
+    payload = api._info()
+    expect(payload["plugin"] == "h3-relay", "info payload is wrong")
+    expect(len(payload["templates"]) == 4, "info reports %d templates" % len(payload["templates"]))
+    expect(tuple(payload["tailBackoffMs"]) == (150, 250, 450, 700), "tail backoff drifted from 150/250/450/700")
+    expect(payload["maxEdge"] == 1280, "max edge drifted from 1280")
+    expect(payload["refSlots"] == {"itv_h3_mobile_r2v": 9, "itv_h3_mobile_r2v_turbo": 9},
+           "info reports reference slots of %s" % (payload["refSlots"],))
+    expect(api._off(type("R", (), {"headers": {}})()) is None,
+           "a request was refused while the plugin is enabled")
+
+
+def check_per_segment_plan() -> None:
+    """Each segment must run on its own wording, size, steps, seed and pictures.
+
+    The phone queues a segment with the settings it was added at, and later segments
+    may add a picture; flattening the chain onto one set would silently change what
+    the user asked for.
+    """
+    from h3relay import runner, store
+
+    plan = [
+        {"prompt": "first", "params": {"width": 640, "height": 384, "seconds": 4, "steps": 6},
+         "references": ["a.png"], "seed": 11},
+        {"prompt": "second", "params": {"width": 704, "height": 480, "seconds": 6, "steps": 9},
+         "references": ["a.png", "b.png"], "seed": 22},
+    ]
+    record = store.new_record("check-2", "itv_h3_mobile_r2v", "x", plan,
+                              {"auto": True, "prefix": "pp"}, {})
+    record["tail"] = "tail.png"
+    case = runner.Runner()
+
+    first = case._graph_for(record, 1)
+    second = case._graph_for(record, 2)
+
+    for graph_doc, prompt, size, steps, seed, prefix in (
+        (first, "first", (640, 384), 6, 11, "pp_01"),
+        (second, "second", (704, 480), 9, 22, "pp_02"),
+    ):
+        expect(cell(graph_doc, ("886", "text")) == prompt, "the segment's own prompt was not used")
+        core = (graph_doc.get("136") or {}).get("inputs") or {}
+        expect((core.get("width"), core.get("height")) == size,
+               "segment size %s did not reach the core" % (size,))
+        expect(cell(graph_doc, ("124", "steps")) == steps, "segment steps did not reach the sampler")
+        expect(cell(graph_doc, ("910", "seed")) == seed, "segment seed did not reach the core")
+        expect(cell(graph_doc, ("908", "filename_prefix")) == prefix, "segment numbering is wrong")
+
+    pictures = [name for _slot, name in sorted(
+        (slot, (first.get(node) or {}).get("inputs", {}).get("image"))
+        for slot, node in _ref_slots(first).items())]
+    expect(pictures == ["a.png"], "segment 1 carried %s" % (pictures,))
+
+    pictures = [name for _slot, name in sorted(
+        (slot, (second.get(node) or {}).get("inputs", {}).get("image"))
+        for slot, node in _ref_slots(second).items())]
+    # The rule the whole chain rests on: the tail is the last picture, never in between.
+    expect(pictures == ["a.png", "b.png", "tail.png"],
+           "segment 2 carried %s instead of its own pictures with the tail last" % (pictures,))
+
+    from h3relay import templates
+
+    # The node declares max 9 for both; the Turbo template wires only six of them and
+    # must still be able to take nine pictures.
+    expect(templates.ref_slot_count("itv_h3_mobile_r2v") == 9, "the reference slot count is wrong")
+    expect(templates.ref_slot_count("itv_h3_mobile_r2v_turbo") == 9,
+           "the turbo template was counted by its wires instead of the node's own limit")
+
+    turbo = graph.build("itv_h3_mobile_r2v_turbo", "p", {}, 1, "pp_02", "tail.png",
+                        ["p%d.png" % index for index in range(1, 9)], 2)
+    filled = [name for _slot, name in sorted(
+        (slot, (turbo.get(node) or {}).get("inputs", {}).get("image"))
+        for slot, node in templates.ref_loaders(turbo, "151:11").items())]
+    expect(filled == ["p%d.png" % index for index in range(1, 9)] + ["tail.png"],
+           "the turbo template did not take eight pictures plus the tail: %s" % (sorted(filled),))
+    extra = [node_id for node_id in turbo if node_id.startswith("h3relay_ref_")]
+    expect(len(extra) == 3, "the turbo template gained %d extra loaders instead of 3" % len(extra))
+    full = store.new_record(
+        "check-3", "itv_h3_mobile_r2v", "x",
+        [{"prompt": "a", "references": ["a.png"]}] +
+        [{"prompt": "b", "references": ["p%d.png" % index for index in range(9)]}],
+        {}, {})
+    full["tail"] = "tail.png"
+    try:
+        case._graph_for(full, 2)
+        FAILURES.append("a segment with every slot filled still took the tail")
+    except graph.PlanError:
+        pass
+
+
+def _ref_slots(graph_doc: dict) -> dict:
+    """The reference sockets this built graph still carries, in slot order."""
+    from h3relay import templates
+
+    return templates.ref_loaders(graph_doc, "136")
+
+
+def check_project_name() -> None:
+    """The project name is the chain's identity, and a reused one gets a suffix."""
+    from h3relay import api, runner
+
+    keep = runner.RUNNER.records
+    was_loaded = runner.RUNNER._loaded
+    try:
+        runner.RUNNER._loaded = True
+        runner.RUNNER.records = {
+            "a": {"chainId": "a", "numbering": {"prefix": "proj"}, "createdAt": 1},
+            "b": {"chainId": "b", "numbering": {"prefix": "proj-2"}, "createdAt": 2},
+        }
+        expect(api._unique_prefix("proj") == "proj-3",
+               "a reused project name did not get a free suffix")
+        expect(api._unique_prefix("fresh") == "fresh", "a free project name was changed")
+        expect(api._unique_prefix("a/b c") == "a_b_c", "a project name was not made filename safe")
+    finally:
+        runner.RUNNER.records = keep
+        runner.RUNNER._loaded = was_loaded
+
+
+def check_chain_control() -> None:
+    """What pause and stop are allowed to do, exercised on a throwaway runner.
+
+    Both rules exist to protect information the user cannot get back: the reason a
+    chain failed, and an honest answer about whether the card is still working.
+    """
+    from h3relay import config, runner, store
+
+    original = config.CHAINS_PATH
+    scratch = tempfile.mkdtemp(prefix="h3r-check-")
+    config.CHAINS_PATH = scratch
+    try:
+        case = runner.Runner()
+        case.add(store.new_record("check-1", "itv_h3_mobile_r2v", "x",
+                                  [{"prompt": "a", "references": ["ref.png"]},
+                                   {"prompt": "b", "references": ["ref.png"]}],
+                                  {}, {}))
+        record = case.get("check-1")
+        record["state"] = store.RUNNING
+        record["segs"][0]["state"] = "running"
+
+        asked = case.pause("check-1")
+        expect(asked["state"] == store.RUNNING, "pause mid-segment reported the card as idle")
+        expect(asked["pauseRequested"] is True, "pause mid-segment left no request behind")
+        expect(store.summary(asked)["pauseRequested"] is True, "the summary drops the pause request")
+        back = case.resume("check-1")
+        expect(back["pauseRequested"] is False and back["state"] == store.RUNNING,
+               "resume did not withdraw the pause request")
+
+        record["segs"][0]["state"] = "done"
+        record["segs"][1]["state"] = "running"
+        expect(case.pause("check-1")["state"] == store.RUNNING, "a fresh segment was paused mid-flight")
+
+        record["state"] = store.FAILED
+        record["error"] = "segment 1: out of memory"
+        kept = case.stop("check-1", True)
+        expect(kept["state"] == store.FAILED and kept["error"] == "segment 1: out of memory",
+               "stop overwrote a failed chain's reason")
+
+        record["state"] = store.DONE
+        record["error"] = None
+        expect(case.stop("check-1")["state"] == store.DONE, "stop turned a finished chain into stopped")
+
+        record["state"] = store.RUNNING
+        record["segs"][1]["state"] = "running"
+        halted = case.stop("check-1")
+        expect(halted["state"] == store.STOPPED, "stop left a running chain alive")
+        expect(all(seg["state"] != "running" for seg in halted["segs"]), "stop left a segment marked running")
+
+        expect(runner._timeout_seconds({"policy": {"segmentTimeoutSec": 90}}) == 90.0,
+               "the segment timeout is not read from the chain's own policy")
+        expect(runner._timeout_seconds({}) == runner.DEFAULT_SEGMENT_TIMEOUT, "the timeout default moved")
+    finally:
+        config.CHAINS_PATH = original
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def main() -> int:
+    print("templates")
+    for template_id in templates.BINDINGS:
+        check_template(template_id)
+    print("numbering")
+    check_numbering()
+    print("no deletion")
+    check_no_deletion()
+    print("relay gate")
+    check_relay_gate()
+    print("panel")
+    check_panel()
+    print("no token")
+    check_no_token()
+    print("per-segment plan")
+    check_per_segment_plan()
+    print("project name")
+    check_project_name()
+    print("chain control")
+    check_chain_control()
+
+    print("routes")
+    check_routes()
+    if FAILURES:
+        print("\nFAILED (%d)" % len(FAILURES))
+        for item in FAILURES:
+            print(" -", item)
+        return 1
+    print("\nall checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,216 @@
+"""Turning one stored template into the graph for one segment.
+
+Every write lands on a cell the binding declares. Nothing is searched for at run
+time and nothing is invented: the phone decided the wording, the size and the
+seeds; this module only puts them where the template keeps them.
+"""
+
+import copy
+import re
+
+from . import templates
+
+SAFE_PREFIX = re.compile(r"[\\/:*?\"<>|\s]+")
+
+
+class PlanError(ValueError):
+    pass
+
+
+def sanitize(raw: str, limit: int = 40) -> str:
+    cleaned = SAFE_PREFIX.sub("_", (raw or "").strip()).strip("_.")
+    return cleaned[:limit]
+
+
+def segment_prefix(numbering: dict, index: int) -> str:
+    """`h3_seq` + segment number, the same shape the phone writes.
+
+    A chain whose files cannot be told apart is a chain you cannot hand back: the
+    numbering is part of the contract, not a cosmetic detail.
+    """
+    numbering = numbering or {}
+    auto = bool(numbering.get("auto", True))
+    base = sanitize(numbering.get("prefix") or "")
+    if not auto:
+        return base or "h3"
+    number = "%02d" % max(1, min(99, index))
+    return ("%s_%s" % (base, number)) if base else ("h3_seq_" + number)
+
+
+def _inputs(graph: dict, node_id: str) -> dict:
+    node = graph.get(node_id)
+    if not isinstance(node, dict):
+        raise PlanError("node %s is missing from the template" % node_id)
+    inputs = node.get("inputs")
+    if not isinstance(inputs, dict):
+        raise PlanError("node %s has no inputs" % node_id)
+    return inputs
+
+
+def apply_resolution(graph: dict, binding: dict, params: dict) -> None:
+    width, height = params.get("width"), params.get("height")
+    if width and height:
+        # Literal pixels on the core node replace the selector's math, which is how
+        # an exact size survives a template that computes width from a megapixel box.
+        core = _inputs(graph, binding["core"])
+        core["width"] = int(width)
+        core["height"] = int(height)
+        return
+    selector = _inputs(graph, binding["resolution"])
+    ratio = params.get("ratio")
+    if ratio:
+        selector["aspect_ratio"] = ratio
+    megapixels = params.get("megapixels")
+    if megapixels:
+        selector["megapixels"] = max(0.1, min(16.0, float(megapixels)))
+    multiple = params.get("multiple")
+    if multiple and "multiple" in selector:
+        selector["multiple"] = max(8, min(128, int(multiple)))
+
+
+def apply_common(graph: dict, binding: dict, prompt: str, params: dict,
+                 seed, prefix: str) -> None:
+    cell = binding["prompt"]
+    _inputs(graph, cell[0])[cell[1]] = prompt
+
+    if seed is not None:
+        cell = binding["seed"]
+        _inputs(graph, cell[0])[cell[1]] = int(seed)
+
+    cell = binding["prefix"]
+    _inputs(graph, cell[0])[cell[1]] = prefix
+
+    seconds = params.get("seconds")
+    if seconds:
+        cell = binding["duration"]
+        _inputs(graph, cell[0])[cell[1]] = float(seconds)
+
+    steps = params.get("steps")
+    if steps:
+        cell = binding["steps"]
+        _inputs(graph, cell[0])[cell[1]] = max(1, min(10000, int(steps)))
+
+    fps = params.get("fps")
+    if fps and binding.get("fps"):
+        cell = binding["fps"]
+        _inputs(graph, cell[0])[cell[1]] = max(1, min(120, int(fps)))
+
+    apply_resolution(graph, binding, params)
+
+
+def attach_start(graph: dict, binding: dict, filename: str, references=None,
+                 segment: int = 1) -> str:
+    """Point the opening picture at `filename`; returns a note about how it was attached.
+
+    `frames` and `guide` templates own a single start loader, so the tail simply
+    takes its place. `refs` templates describe the opening through reference
+    sockets: the user's pictures keep their order and the tail is appended right
+    after them, so `<Picture n>` means the same thing on every segment.
+    """
+    family = binding["family"]
+
+    if family in ("frames", "guide"):
+        loader = templates.entry_loader(binding, graph)
+        if not loader:
+            raise PlanError("the template has no reachable start-image loader")
+        if not filename:
+            # A chain that starts from text alone: cut the opening picture instead of
+            # leaving the template's sample in place.
+            _inputs(graph, binding["core"]).pop("first_frame", None)
+            _inputs(graph, binding["core"]).pop("ref_images.ref_image_0", None)
+            return "text only"
+        _inputs(graph, loader)["image"] = filename
+        return "start image replaced"
+
+    core_inputs = _inputs(graph, binding["core"])
+    wired = templates.ref_loaders(graph, binding["core"])
+    if not wired:
+        raise PlanError("the template has no reachable reference sockets")
+
+    wanted = [item for item in (references or []) if item]
+    if segment > 1:
+        # The rule the chain rests on: the tail is always the last picture.
+        wanted = wanted + [filename]
+
+    capacity = templates.ref_capacity(binding["core_class"], fallback=binding.get("ref_capacity") or len(wired))
+    if len(wanted) > capacity:
+        raise PlanError("this template accepts %d reference pictures; the chain needs %d"
+                        % (capacity, len(wanted)))
+
+    # Sockets are renumbered to 0,1,2… in picture order rather than kept as the
+    # template happened to number them. The core reads them by number, so a gap left by
+    # a template (Turbo skips ref_image_0 and stops at 6) would put a later picture —
+    # the tail — ahead of an earlier one. Picture order is the contract; socket numbers
+    # are only how it is spelled.
+    loaders = [wired[slot] for slot in sorted(wired)]
+    for position, picture in enumerate(wanted):
+        if position < len(loaders):
+            node_id = loaders[position]
+            _inputs(graph, node_id)["image"] = picture
+        else:
+            # The node would take this picture, but the template never wired a loader
+            # for it. Add one: a plain LoadImage, the class the wired slots already use,
+            # under an id no template node can collide with.
+            node_id = "h3relay_ref_%d" % position
+            graph[node_id] = {"class_type": "LoadImage", "inputs": {"image": picture}}
+        core_inputs["ref_images.ref_image_%d" % position] = [node_id, 0]
+
+    # Every socket past the pictures this segment uses is cut from this copy only, so a
+    # template's sample picture never rides along as an extra reference.
+    for key in [name for name in core_inputs if name.startswith("ref_images.ref_image_")]:
+        suffix = key.rsplit("_", 1)[-1]
+        if not suffix.isdigit() or int(suffix) >= len(wanted):
+            core_inputs.pop(key, None)
+    for node_id in loaders:
+        if _unreferenced(graph, node_id):
+            graph.pop(node_id, None)
+    return "references: %d + tail" % (len(wanted) - (1 if segment > 1 else 0))
+
+
+def _unreferenced(graph: dict, node_id: str) -> bool:
+    for node in graph.values():
+        for value in (node.get("inputs") or {}).values():
+            if isinstance(value, list) and value and str(value[0]) == node_id:
+                return False
+    return True
+
+
+AUDIO_SOCKET = "ref_audios."
+AUDIO_LOADERS = ("VHS_LoadAudioUpload",)
+
+
+def drop_reference_audio(graph: dict, binding: dict) -> None:
+    """Cut the reference-audio sockets and the loaders behind them.
+
+    The templates keep three microphone sockets wired to file loaders whose only
+    value is a placeholder — `{{audio}}` — because the desktop graph lets you drop a
+    recording in. A chain never does: it carries text and pictures, so those sockets
+    have to go. Leaving them in is not cosmetic: the placeholder is not a file, so
+    validation fails, and ComfyUI then skips the video node that depends on the same
+    node, which is how a segment can "finish" in a tenth of a second with no video.
+    """
+    core = _inputs(graph, binding["core"])
+    sockets = [key for key in core if key.startswith(AUDIO_SOCKET)]
+    for key in sockets:
+        core.pop(key, None)
+    if not sockets:
+        return
+
+    still_used = set()
+    for node in graph.values():
+        for value in (node.get("inputs") or {}).values():
+            if isinstance(value, list) and value:
+                still_used.add(str(value[0]))
+    for node_id in [key for key, node in graph.items() if node.get("class_type") in AUDIO_LOADERS]:
+        if node_id not in still_used:
+            graph.pop(node_id, None)
+
+
+def build(template_id: str, prompt: str, params: dict, seed, prefix: str,
+          start_image: str, references=None, segment: int = 1) -> dict:
+    binding = templates.BINDINGS[template_id]
+    graph = copy.deepcopy(templates.nodes(template_id))
+    attach_start(graph, binding, start_image, references, segment)
+    drop_reference_audio(graph, binding)
+    apply_common(graph, binding, prompt, params, seed, prefix)
+    return graph
