@@ -189,7 +189,7 @@ def check_no_token() -> None:
 
         async def json(self):
             return {"chainId": "selfcheck-open", "templateId": "ttv_h3_mobile_frames",
-                    "segments": 1, "prompts": ["a"], "params": {}, "numbering": {}, "policy": {}}
+                    "segments": 1, "plan": [{"prompt": "a"}], "numbering": {}, "policy": {}}
 
     gate = asyncio.run(api.create_chain(Submitter()))
     expect(gate.status == 409, "a headerless submission did not reach the template gate (%s)" % gate.status)
@@ -223,8 +223,7 @@ def check_relay_gate() -> None:
         "chainId": "selfcheck-gate",
         "templateId": "ttv_h3_mobile_frames",
         "segments": 2,
-        "prompts": ["a", "b"],
-        "params": {},
+        "plan": [{"prompt": "a"}, {"prompt": "b"}],
         "numbering": {},
         "policy": {},
     }
