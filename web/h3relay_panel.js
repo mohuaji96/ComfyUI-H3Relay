@@ -713,10 +713,13 @@ class RelayPanel {
         line.append(el("span", null, `${record.segment || 1}/${total} 段`));
         const now = Date.now();
         const began = record.startedAt || now;
-        if (state === "running" || state === "queued" || state === "paused") {
+        // 排队中的链还没开始跑，秒数从提交那刻起涨，摆出来只会让人以为已经在算；
+        // 这一段留白，等真正开跑再显示。
+        if (state === "running" || state === "paused") {
             line.append(el("span", null, "·"));
             line.append(el("span", "h3r-strong", `已用 ${clock(now - began)}`));
-        } else if (record.startedAt && record.updatedAt) {
+        } else if (state !== "queued" && record.startedAt && record.updatedAt) {
+            // 排队链的起始时间取的是创建时刻，落进这支会显示成「共 …」，同样不该有。
             line.append(el("span", null, "·"));
             line.append(el("span", null, `共 ${clock(record.updatedAt - record.startedAt)}`));
         }

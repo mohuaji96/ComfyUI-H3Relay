@@ -169,6 +169,15 @@ def check_panel() -> None:
     expect("X-H3Relay-Token" not in panel, "the panel still sends a token")
     expect("h3relay.token" not in panel, "the panel still stores a token")
     expect("h3r-token" not in panel, "the panel still has a token box")
+    # A queued chain has not started; a ticking clock would read as work in progress.
+    clock_at = panel.find("已用")
+    guard = panel[panel.rfind("if (", 0, clock_at):clock_at]
+    expect(clock_at > 0 and "queued" not in guard,
+           "queued chains still show an elapsed clock")
+    total_at = panel.find("`共 ")
+    total_guard = panel[panel.rfind("if (", 0, total_at):total_at]
+    expect(total_at > 0 and "queued" in total_guard,
+           "queued chains still show a total duration")
 
 
 def check_no_token() -> None:
