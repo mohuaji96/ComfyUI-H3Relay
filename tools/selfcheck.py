@@ -289,6 +289,13 @@ def check_routes() -> None:
 
             return decorate
 
+        def patch(self, path):
+            def decorate(handler):
+                self.paths.append(("PATCH", path))
+                return handler
+
+            return decorate
+
     instance = type("Instance", (), {"routes": FakeRoutes()})()
     server = types.ModuleType("server")
     server.PromptServer = type("PromptServer", (), {"instance": instance})
@@ -514,11 +521,17 @@ def check_13_features() -> None:
     # A tail is a version, never a rewrite. The naming half needs no input folder, so it
     # is checked here; writing one needs a real ComfyUI and is left to the unit tests.
     seg = {"index": 1, "tailVersions": []}
-    expect(tails.next_id(seg) == "v001", "the first tail version is %s" % tails.next_id(seg))
-    seg["tailVersions"].append({"id": "v001", "file": tails.relative("selfcheck", "v001")})
-    expect(tails.next_id(seg) == "v002", "a used version id was handed out again")
-    expect(tails.relative("selfcheck", "v002") == "h3_tails/selfcheck/v002.png",
-           "tail files are not kept per chain and per version")
+    expect(tails.next_id("selfcheck", seg) == "v001",
+           "the first tail version is %s" % tails.next_id("selfcheck", seg))
+    seg["tailVersions"].append({"id": "v001", "file": tails.relative("selfcheck", seg, "v001")})
+    expect(tails.next_id("selfcheck", seg) == "v002", "a used version id was handed out again")
+    expect(tails.relative("selfcheck", seg, "v002") == "h3_tails/selfcheck/segment_001/v002.png",
+           "tail files are not kept per chain, per segment and per version")
+    # Two segments of one chain must never share a tail file — that collision is what
+    # made segment 2's first cut overwrite segment 1's.
+    other = {"index": 2, "tailVersions": []}
+    expect(tails.relative("selfcheck", other, "v001") != tails.relative("selfcheck", seg, "v001"),
+           "two segments of one chain still write the same tail file")
 
     # Integrity is three-valued, and only a measured file may be called valid.
     result = integrity.check(None, "video")

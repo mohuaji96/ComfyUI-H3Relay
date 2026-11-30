@@ -64,6 +64,10 @@ SEG_STOPPED = "stopped"
 SEG_UNKNOWN = "unknown"
 SEG_IN_FLIGHT = (SEG_SUBMITTING, SEG_QUEUED, SEG_RUNNING, SEG_EXTRACTING)
 
+# How a re-run is scoped. "target_only" re-renders the segment the user pointed at and
+# marks what follows as stale; "target_and_following" re-renders everything from there.
+RETRY_MODES = ("target_only", "target_and_following")
+
 # History / queue answers. `unknown` is a real answer and must never be folded into
 # either of the others.
 FOUND = "found"
@@ -297,6 +301,11 @@ class Runner:
                     seg["needsReconcile"] = True
                 elif seg.get("state") in (SEG_RUNNING, SEG_QUEUED, SEG_EXTRACTING):
                     seg["state"] = SEG_QUEUED
+                if seg.get("video") and self._recorded_video(seg):
+                    # Whatever happens next, this segment already has a video on disk.
+                    # Remembered here because the state above is rewritten to "queued"
+                    # and the original reason — it was extracting its tail — is gone.
+                    seg["restartHaveVideo"] = True
             record["restartCheck"] = True
             try:
                 self.require(record)
@@ -498,8 +507,28 @@ class Runner:
         record["stopRequested"] = False
         record["cancelRequested"] = True
         record["cancelState"] = "pending"
+        # The intent goes to disk before ComfyUI is interrupted. A crash between the
+        # two used to leave a record that still said "running" with no trace of the
+        # stop, and the next start treated the interrupted prompt as lost work.
+        try:
+            self.require(record)
+        except StorageUnavailable as error:
+            record["cancelRequested"] = False
+            record["cancelState"] = None
+            self._protect(record, "the stop could not be recorded, so nothing was "
+                                  "interrupted (%s)" % error)
+            return record
         outcome = self._cancel(prompt_id)
         record["cancelOutcome"] = outcome
+        if outcome.get("found"):
+            # The prompt had already finished. Nothing is cancelled and nothing is
+            # relabelled: the request stays on the record and the loop collects the
+            # video it produced, then stops.
+            record["cancelRequested"] = False
+            record["cancelState"] = None
+            record["stopRequested"] = True
+            events.log(chain_id, "cancel_after_finish", promptId=prompt_id, outcome=outcome)
+            return self._commit(record, "stop request")
         if outcome["confirmed"]:
             record["cancelRequested"] = False
             record["cancelState"] = None
@@ -521,12 +550,31 @@ class Runner:
         return None
 
     def _cancel(self, prompt_id: str) -> dict:
-        """Asks ComfyUI to drop a prompt and reports whether that can be confirmed."""
+        """Asks ComfyUI to drop a prompt and reports whether that can be confirmed.
+
+        History is asked first. A prompt that already succeeded is gone from the queue
+        too, so "the queue no longer has it" alone cannot tell a finished segment from
+        an interrupted one — and treating the first as the second threw away the video
+        that had just been written.
+        """
         outcome = {"promptId": prompt_id, "interrupted": False, "dequeued": False,
-                   "confirmed": False, "unknown": False}
+                   "confirmed": False, "unknown": False, "found": False}
         if not prompt_id:
             outcome["confirmed"] = True
             return outcome
+        state, entry = _history(prompt_id)
+        if state == FOUND:
+            # It finished on its own. Interrupting now would be pointless and reporting
+            # "stopped" would erase the video it just produced.
+            outcome["found"] = True
+            outcome["history"] = _status(entry)
+            return outcome
+        if state == UNKNOWN:
+            # History cannot be read, so "already finished" cannot be ruled out. The
+            # interrupt and dequeue below are still issued — both are no-ops when the
+            # prompt is gone — and the caller is told the verdict rests on the queue
+            # alone instead of being refused a stop it asked for.
+            outcome["historyUnknown"] = True
         try:
             queue = _queue()
         except Exception:
@@ -595,6 +643,10 @@ class Runner:
             # History first, for the same reason `_wait` does: a prompt that finished
             # between the request and this tick is not a cancelled segment.
             state, entry = _history(prompt_id)
+            if state == UNKNOWN:
+                # Readable enough to know it exists is not readable enough to decide
+                # what happened. Keep the request; the next tick asks again.
+                continue
             if state == FOUND:
                 record["cancelRequested"] = False
                 record["cancelState"] = None
@@ -602,7 +654,9 @@ class Runner:
                 if seg is not None:
                     if _status(entry) == "success":
                         # The video is there; nothing more will be submitted, so the chain
-                        # ends as stopped but keeps what it produced.
+                        # ends as stopped but keeps what it produced — registered, not
+                        # orphaned, which is what "stopped" used to mean here.
+                        self._adopt_video(record, seg, entry)
                         self._settle_stop(record, "stopped by the phone")
                     else:
                         self._fail(record, seg, self._error_text(seg))
@@ -616,6 +670,9 @@ class Runner:
                 self._settle_stop(record)
             elif live == PRESENT:
                 self._cancel(prompt_id)
+            elif record.get("cancelState") != "unknown":
+                record["cancelState"] = "unknown"
+                self._save(record)
 
     async def _run(self, record: dict) -> None:
         while True:
@@ -649,6 +706,25 @@ class Runner:
                 # below whatever the answer is.
                 verdict = self._resolve_restart(record, seg)
                 record["restartCheck"] = False
+                if verdict == "extract":
+                    seg.pop("restartHaveVideo", None)
+                    seg["state"] = SEG_EXTRACTING
+                    seg["note"] = ("the video survived the restart; only its tail frame "
+                                   "was finished again")
+                    try:
+                        await self._finish_segment(record, seg, index)
+                    except frame.FrameError as error:
+                        self._fail(record, seg, "tail frame: %s [%s]"
+                                   % (error, getattr(error, "code", "frame_error")))
+                        return
+                    except StorageUnavailable as error:
+                        self._protect(record, "the recovered segment could not be recorded (%s)"
+                                      % error)
+                        return
+                    events.log(record["chainId"], "restart_recovered", segment=index)
+                    if not self._after_segment(record, index):
+                        return
+                    continue
                 if verdict == "unknown":
                     self._review(record, seg,
                                  "this segment's prompt was acknowledged before the restart "
@@ -682,7 +758,10 @@ class Runner:
 
             try:
                 if not seg.get("promptId"):
-                    prompt = self._graph_for(record, index)
+                    # One id per hand-over, so a re-run's files cannot be mistaken for
+                    # the first run's: the prefix below carries it.
+                    seg["attemptId"] = "a%03d" % (len(seg.get("attempts") or []) + 1)
+                    prompt = self._graph_for(record, index, seg.get("attemptId"))
                     prompt_id = str(uuid.uuid4())
                     # Written down before the queue can see the graph. If this process
                     # dies in between, the next start finds an id it can look up
@@ -785,25 +864,33 @@ class Runner:
                 self._protect(record, "the segment finished but its result could not be "
                                       "recorded (%s)" % error)
                 return
-            # The last segment finishing is the end of the chain. Checking the pause
-            # request first left a chain that could never reach "done" as long as one
-            # had been asked for while it was running.
-            if index >= record["segments"]:
-                record["currentSegment"] = record["segments"]
-                record["state"] = store.DONE
-                record["stopRequested"] = False
-                self._save(record)
+            if not self._after_segment(record, index):
                 return
-            record["currentSegment"] = index + 1
-            if record.get("stopRequested"):
-                self._settle_stop(record)
-                return
-            if record.get("pauseRequested"):
-                record["pauseRequested"] = False
-                record["state"] = store.PAUSED
-                self._save(record)
-                return
+
+    def _after_segment(self, record: dict, index: int) -> bool:
+        """Bookkeeping once a segment is complete. False when the chain stops here.
+
+        The last segment finishing is the end of the chain. Checking the pause request
+        first left a chain that could never reach "done" as long as one had been asked
+        for while it was running.
+        """
+        if index >= record["segments"]:
+            record["currentSegment"] = record["segments"]
+            record["state"] = store.DONE
+            record["stopRequested"] = False
             self._save(record)
+            return False
+        record["currentSegment"] = index + 1
+        if record.get("stopRequested"):
+            self._settle_stop(record)
+            return False
+        if record.get("pauseRequested"):
+            record["pauseRequested"] = False
+            record["state"] = store.PAUSED
+            self._save(record)
+            return False
+        self._save(record)
+        return True
 
     async def _submit_once(self, prompt: dict, prompt_id: str) -> str:
         """Hands one graph to the queue with nothing else submitting at the same time."""
@@ -822,6 +909,11 @@ class Runner:
         disappearance has one explanation; a segment that was still mid-submit has none,
         and guessing would either duplicate a running job or lose a generated segment.
         """
+        if seg.get("restartHaveVideo"):
+            # This segment already wrote its video and only the tail of it was missing.
+            # Re-rendering would spend the same GPU minutes again and could overwrite a
+            # result that is sitting on disk: recover the tail instead.
+            return "extract"
         prompt_id = seg.get("promptId")
         if not prompt_id:
             return "submit"
@@ -911,14 +1003,16 @@ class Runner:
         record["state"] = store.STOPPED
         record["error"] = reason
         for seg in record.get("segs") or []:
-            if seg.get("state") in (SEG_PENDING, SEG_SUBMITTING, SEG_QUEUED, SEG_RUNNING,
-                                    SEG_EXTRACTING):
+            # Only what was actually handed over is relabelled. A segment that never
+            # started keeps "pending": calling it stopped made "was it ever run?" a
+            # question the record could no longer answer.
+            if seg.get("state") in SEG_IN_FLIGHT:
                 seg["state"] = SEG_STOPPED
         events.log(record.get("chainId"), "chain_stopped",
                    segment=record.get("currentSegment"), reason=reason)
         return self._commit(record, "stop")
 
-    def _graph_for(self, record: dict, index: int) -> dict:
+    def _graph_for(self, record: dict, index: int, attempt: str | None = None) -> dict:
         plan = record.get("plan") or []
         step = plan[index - 1] if len(plan) >= index else {}
 
@@ -929,9 +1023,20 @@ class Runner:
         if isinstance(brought, dict) and brought:
             # The files are still named by the chain, not by whatever prefix happened to
             # be in the caller's graph: the record and the folder have to agree.
-            prefix = graph.segment_prefix(record.get("numbering") or {}, index)
+            prefix = graph.segment_prefix(record.get("numbering") or {}, index, attempt)
+            # The first segment may start from a picture — its own for a fresh project,
+            # the parent's tail for a branch. A placeholder left in it used to travel to
+            # ComfyUI as the literal string, so it is filled in or refused here.
             if index == 1:
-                return graph.apply_prefix(brought, prefix)
+                start = step.get("startImage")
+                prepared = graph.apply_prefix(brought, prefix)
+                if graph.has_placeholder(prepared):
+                    if not start:
+                        raise graph.PlanError(
+                            "the first segment's graph asks for %s but the project has no "
+                            "starting picture" % graph.TAIL_PLACEHOLDER)
+                    return graph.inject_tail(prepared, start)
+                return prepared
             tail = record.get("tail")
             if not tail:
                 raise graph.PlanError("the previous segment produced no tail frame")
@@ -947,7 +1052,7 @@ class Runner:
             step.get("prompt") or "",
             step.get("params") or {},
             step.get("seed"),
-            graph.segment_prefix(record.get("numbering") or {}, index),
+            graph.segment_prefix(record.get("numbering") or {}, index, attempt),
             start,
             step.get("references") or [],
             index,
@@ -1031,14 +1136,33 @@ class Runner:
                 return "%s: %s" % (node, str(text).strip()[:300])
         return "the segment failed"
 
-    async def _finish_segment(self, record: dict, seg: dict, index: int) -> None:
-        entry_state, entry = _history(seg.get("promptId") or "")
-        entry = entry or {}
-        video = _video_of(entry)
+    def _recorded_video(self, seg: dict) -> str | None:
+        """The absolute path of the video this record already names, when it is there."""
+        name = str(seg.get("videoName") or "")
+        if not name and not seg.get("video"):
+            return None
+        folder = _folder(str(seg.get("videoType") or "output"))
+        candidate = os.path.join(folder, seg.get("videoSubfolder") or "", name)
+        if os.path.isfile(candidate):
+            return candidate
+        fallback = os.path.join(config.output_dir(), str(seg.get("video") or ""))
+        if seg.get("video") and os.path.isfile(fallback):
+            return fallback
+        return None
+
+    def _adopt_video(self, record: dict, seg: dict, entry: dict) -> bool:
+        """Writes a finished video's location into the record.
+
+        False when the history entry names no video. Used both by the ordinary finish
+        path and by a stop that arrived after the prompt had already succeeded: the
+        file exists either way, and a record that says "stopped" with no video behind
+        it is the record that loses the video.
+        """
+        video = _video_of(entry or {})
         if video is None:
-            raise frame.FrameError("the segment finished but produced no video", "no_video")
-        absolute = _absolute(video)
-        seg["video"] = os.path.join(video.get("subfolder") or "", video["filename"]).replace("\\", "/")
+            return False
+        seg["video"] = os.path.join(video.get("subfolder") or "",
+                                    video["filename"]).replace("\\", "/")
         # The type decides where the file lives. 1.2.0 kept only the relative name and
         # then always looked in output/, so a temp file read as missing forever.
         seg["videoType"] = str(video.get("type") or "output")
@@ -1047,10 +1171,36 @@ class Runner:
         seg["finishedAt"] = int(time.time() * 1000)
         timings = seg.setdefault("timings", {})
         timings["finishedAt"] = seg["finishedAt"]
+        timings["historyCompletedAt"] = seg["finishedAt"]
         if timings.get("submittedAt"):
             timings["segmentMs"] = max(0, seg["finishedAt"] - int(timings["submittedAt"]))
-        events.log(record["chainId"], "segment_video", segment=index,
-                   file=seg["video"], bytes=_size_of(absolute))
+        events.log(record.get("chainId"), "segment_video", segment=seg.get("index"),
+                   file=seg["video"], bytes=_size_of(_absolute(video)))
+        return True
+
+    async def _finish_segment(self, record: dict, seg: dict, index: int) -> None:
+        entry_state, entry = _history(seg.get("promptId") or "")
+        if entry and _video_of(entry) is not None:
+            self._adopt_video(record, seg, entry)
+        elif seg.get("video") and self._recorded_video(seg):
+            # The history was cleared by a restart, but the segment's own record says
+            # where the video is and the file is there. That is a result, not a loss:
+            # adopt it and carry on with the tail instead of rendering again.
+            events.log(record.get("chainId"), "segment_video_recovered", segment=index,
+                       file=seg["video"])
+            seg.setdefault("timings", {}).setdefault("finishedAt",
+                                                     int(time.time() * 1000))
+        else:
+            raise frame.FrameError("the segment finished but produced no video", "no_video")
+        absolute = self._recorded_video(seg)
+        if not absolute:
+            raise frame.FrameError("the segment finished but its video is not on disk",
+                                   "no_video")
+        # Measured once, here, beside ComfyUI's own record rather than instead of it.
+        # A machine without the tools answers "unknown", which is not "fine".
+        started = time.monotonic()
+        seg["integrity"] = await asyncio.to_thread(integrity.check, absolute, "video")
+        seg.setdefault("timings", {})["integrityMs"] = int((time.monotonic() - started) * 1000)
         if index < record["segments"]:
             # Cutting the tail shells out to ffmpeg and can take minutes on a long
             # clip. Run off the event loop: this thread also serves every HTTP route,
@@ -1058,6 +1208,7 @@ class Runner:
             seg["state"] = SEG_EXTRACTING
             self._save(record)
             version_id, target = tails.reserve(record["chainId"], seg, "auto")
+            extract_began = time.monotonic()
             try:
                 result = await asyncio.to_thread(frame.extract_tail, absolute, target)
             except frame.FrameError as error:
@@ -1073,9 +1224,14 @@ class Runner:
                                      params={"atSeconds": result.get("atSeconds"),
                                              "brightness": result.get("brightness")})
             record["tail"] = version["file"]
+            seg.setdefault("timings", {})["tailExtractMs"] = int(
+                (time.monotonic() - extract_began) * 1000)
             events.log(record["chainId"], "tail_extracted", segment=index,
                        version=version_id, file=version["file"])
         seg["state"] = SEG_DONE
+        # It was re-run for a reason: whatever the old tail change made doubtful about
+        # this segment is answered by the run that just finished.
+        seg["stale"] = False
         seg.pop("needsReconcile", None)
         # The video and the tail are on disk; if this write fails nobody can tell what
         # the segment produced after a restart, so it is required.
@@ -1135,24 +1291,50 @@ class Runner:
             return "still_running"
         return None
 
-    def retry_segment(self, chain_id: str, index: int) -> dict:
-        """Runs segment [index] again, and everything after it.
+    def retry_segment(self, chain_id: str, index: int, mode: str | None = None) -> dict:
+        """Runs segment [index] again — alone, or with everything after it.
 
         The files already produced are never removed: the record stops pointing at them
-        and the new run writes its own. A user who re-runs a segment keeps the old video
-        to compare against, which is the whole reason for re-running it.
+        and the new run writes its own names. A user who re-runs a segment keeps the old
+        video to compare against, which is the whole reason for re-running it.
+
+        Re-running one segment used to mean re-running the rest of the chain as well,
+        without asking: five finished segments could cost minutes of GPU the user never
+        agreed to. When something after the target is finished, the caller must say
+        which of the two it wants.
         """
         record = self.get(chain_id)
         if not record:
             return {"ok": False, "reason": "unknown_chain"}
         if index < 1 or index > record["segments"]:
             return {"ok": False, "reason": "bad_segment"}
+        if record.get("archived"):
+            # The loop skips archived chains by design, so a retried one would sit
+            # queued and invisible. Unarchive it first, deliberately.
+            return {"ok": False, "reason": "archived",
+                    "message": "this chain is archived; unarchive it before re-running"}
         blocked = self._idle(record)
         if blocked:
             return {"ok": False, "reason": blocked}
-        for seg in record["segs"][index - 1:]:
+        # A protected chain is waiting for a person, not for another render. Retrying it
+        # cleared the flags and dropped the only trail of what the old prompt may be
+        # doing on the card.
+        reason = history.protected(record)
+        if reason:
+            return {"ok": False, "reason": "protected", "message": reason}
+        following = [seg for seg in record["segs"][index:] if seg.get("state") == SEG_DONE]
+        if mode not in RETRY_MODES:
+            if following:
+                return {"ok": False, "reason": "mode_required",
+                        "message": "segments after %d are finished; choose target_only or "
+                                   "target_and_following" % index,
+                        "following": [seg.get("index") for seg in following]}
+            mode = "target_and_following"
+        touched = record["segs"][index - 1:] if mode == "target_and_following" \
+            else record["segs"][index - 1:index]
+        for seg in touched:
             seg.setdefault("attempts", []).append({
-                "kind": "manual_retry", "at": int(time.time() * 1000),
+                "kind": "manual_retry", "mode": mode, "at": int(time.time() * 1000),
                 "from": seg.get("state"), "promptId": seg.get("promptId"),
             })
             seg["state"] = SEG_PENDING
@@ -1161,6 +1343,14 @@ class Runner:
             seg["stale"] = True
             seg.pop("needsReconcile", None)
             seg.pop("tailError", None)
+            seg["restartResubmits"] = 0
+            seg["lostCount"] = 0
+        if mode == "target_only":
+            # Kept, not re-run — but they started from a tail that is about to change,
+            # so they are marked instead of silently passing as current.
+            for seg in record["segs"][index:]:
+                if seg.get("state") == SEG_DONE:
+                    seg["stale"] = True
         # The tail the retried segment will start from is the one *before* it, so the
         # chain-level pointer has to move back — otherwise segment `index` would begin
         # from its own old last frame and the retry would be a continuation of itself.
@@ -1169,20 +1359,15 @@ class Runner:
         record["currentSegment"] = index
         record["state"] = store.QUEUED
         record["error"] = None
-        record["needsReview"] = False
-        record["storageFailed"] = False
         record["stopRequested"] = False
         record["pauseRequested"] = False
         record["cancelRequested"] = False
         record["cancelState"] = None
         record["restartCheck"] = False
-        for seg in record["segs"][index - 1:]:
-            seg["restartResubmits"] = 0
-            seg["lostCount"] = 0
-        events.log(chain_id, "segment_retry", segment=index)
+        events.log(chain_id, "segment_retry", segment=index, mode=mode)
         self.require(record)
         self.ensure_started()
-        return {"ok": True, "chain": store.summary(record, with_segments=True)}
+        return {"ok": True, "mode": mode, "chain": store.summary(record, with_segments=True)}
 
     def set_manual_tail(self, chain_id: str, index: int, image: str) -> dict:
         """Uses a picture from the input folder as segment [index]'s last frame."""
@@ -1280,7 +1465,9 @@ class Runner:
         record["segmentsChecked"] = int(record.get("segmentsChecked") or 0) + 1
         events.log(chain_id, "integrity", segment=index, kind=kind,
                    status=result.get("status"), reason=result.get("reason"))
-        self._save(record)
+        # Required, not best effort: a check whose answer never reached the disk would be
+        # reported as a success and gone by the next page load.
+        self.require(record)
         return {"ok": True, "segment": index, "kind": kind, "result": result,
                 "brief": integrity.brief(result)}
 

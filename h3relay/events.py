@@ -34,12 +34,50 @@ def path(chain_id: str) -> str:
     return os.path.join(folder(), "%s.jsonl" % chain_id)
 
 
+_SEQ_FILE = ".seq"
+
+
+def _seq_path() -> str:
+    return os.path.join(folder(), _SEQ_FILE)
+
+
+def _stored_seq() -> int:
+    """The highest sequence number a previous process handed out.
+
+    `_seq` used to start at 0 on every start, so a client that reconnected with
+    `Last-Event-ID: 40` after a restart asked for events newer than 40 while the new
+    process was numbering from 1 — it would have waited forever for numbers that were
+    never going to be issued again.
+    """
+    try:
+        with open(_seq_path(), "r", encoding="utf-8") as handle:
+            return max(0, int(handle.read().strip() or 0))
+    except (OSError, ValueError):
+        return 0
+
+
+_seq = _stored_seq()
+
+
+def _persist_seq(value: int) -> None:
+    """Best effort: a lost counter costs a replay, never a chain."""
+    try:
+        tmp = _seq_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(str(value))
+        os.replace(tmp, _seq_path())
+    except OSError:
+        pass
+
+
 def next_seq() -> int:
-    """Monotonic within this process: what an event stream needs to resume from."""
+    """Monotonic across restarts: what an event stream resumes from."""
     global _seq
     with _lock:
         _seq += 1
-        return _seq
+        value = _seq
+    _persist_seq(value)
+    return value
 
 
 def _clip(value):
@@ -77,11 +115,10 @@ def log(chain_id: str, event: str, **fields) -> dict | None:
     return row
 
 
-def read(chain_id: str, limit: int = 200) -> list[dict]:
-    """The last `limit` rows, oldest first. An unreadable log reads as empty."""
+def _read_file(target: str) -> list[dict]:
     rows = []
     try:
-        with open(path(chain_id), "r", encoding="utf-8") as handle:
+        with open(target, "r", encoding="utf-8") as handle:
             for line in handle:
                 line = line.strip()
                 if not line:
@@ -92,6 +129,21 @@ def read(chain_id: str, limit: int = 200) -> list[dict]:
                     continue
     except OSError:
         return []
+    return rows
+
+
+def read(chain_id: str, limit: int = 200) -> list[dict]:
+    """The last `limit` rows, oldest first. An unreadable log reads as empty.
+
+    The rotated `.1` generation is read too: a chain that ran long enough to rotate
+    used to lose the beginning of its own story, which is exactly the part a diagnosis
+    asks for.
+    """
+    target = path(chain_id)
+    rows = _read_file(target + ".1") + _read_file(target)
+    if not rows:
+        return []
+    rows.sort(key=lambda row: (row.get("at") or 0, row.get("seq") or 0))
     return rows[-limit:]
 
 

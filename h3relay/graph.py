@@ -170,7 +170,16 @@ def _reaches_video(body: dict, start: str) -> bool:
     return False
 
 
-def precheck(body: dict, index: int) -> list[str]:
+def has_placeholder(body: dict) -> bool:
+    """True when any socket in this graph still carries the tail placeholder."""
+    return any(
+        value == TAIL_PLACEHOLDER
+        for node in body.values() if isinstance(node, dict)
+        for value in (node.get("inputs") or {}).values()
+    )
+
+
+def precheck(body: dict, index: int, start_image: str | None = None) -> list[str]:
     """Reasons this graph cannot be run as segment [index]; empty when it can.
 
     Checked when the chain is accepted rather than when the segment comes up: a graph
@@ -230,6 +239,11 @@ def precheck(body: dict, index: int) -> list[str]:
     if index > 1 and not marks:
         problems.append("segment %d has no %s slot in an image loader for the previous "
                         "tail frame" % (index, TAIL_PLACEHOLDER))
+    if index == 1 and marks and not start_image:
+        # Nothing precedes the first segment, so a placeholder in it has nothing to be
+        # filled from. Left alone it travelled to ComfyUI as a literal filename.
+        problems.append("segment 1 carries %s but the project gives it no starting "
+                        "picture" % TAIL_PLACEHOLDER)
     for node_id, key in marks:
         # A placeholder in a loader that feeds nothing the model reads would be filled in
         # and then ignored: the segment would run from whatever that socket already had.
@@ -323,19 +337,26 @@ def sanitize(raw: str, limit: int = 40) -> str:
     return cleaned[:limit]
 
 
-def segment_prefix(numbering: dict, index: int) -> str:
+def segment_prefix(numbering: dict, index: int, attempt: str | None = None) -> str:
     """`h3_seq` + segment number, the same shape the phone writes.
 
     A chain whose files cannot be told apart is a chain you cannot hand back: the
-    numbering is part of the contract, not a cosmetic detail.
+    numbering is part of the contract, not a cosmetic detail. A re-run appends its
+    attempt id, so the second take cannot land on the first one's file names and the
+    old video stays exactly where the record says it is.
     """
     numbering = numbering or {}
     auto = bool(numbering.get("auto", True))
     base = sanitize(numbering.get("prefix") or "")
     if not auto:
-        return base or "h3"
-    number = "%02d" % max(1, min(99, index))
-    return ("%s_%s" % (base, number)) if base else ("h3_seq_" + number)
+        name = base or "h3"
+    else:
+        number = "%02d" % max(1, min(99, index))
+        name = ("%s_%s" % (base, number)) if base else ("h3_seq_" + number)
+    tag = sanitize(str(attempt or ""), limit=8)
+    if tag and tag != "a001":
+        name = "%s_%s" % (name, tag)
+    return name
 
 
 def _inputs(graph: dict, node_id: str) -> dict:

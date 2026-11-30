@@ -14,12 +14,19 @@ import json
 import os
 import zipfile
 
-from . import config, graph, store
+from . import config, graph, store, templates
 
 PACKAGE_VERSION = 1
 DRAFTS_DIR = "drafts"
 MAX_ENTRIES = 64
 MAX_BYTES = 32 * 1024 * 1024
+# A ZIP can be small and still expand to gigabytes. The largest honest package this
+# plugin writes is a plan plus a handful of graphs, so the unpacked total is capped
+# separately and every member's compression ratio is checked as well.
+MAX_UNCOMPRESSED = 64 * 1024 * 1024
+MAX_RATIO = 200
+# What a draft may be edited to contain. Everything else on the record is the plugin's.
+EDITABLE = ("plan", "numbering", "policy", "title", "description", "defaults", "stitch")
 
 
 def drafts_dir() -> str:
@@ -53,6 +60,12 @@ def export(record: dict, include_graphs: bool = True) -> bytes:
             "references": list(step.get("references") or []),
             "startImage": step.get("startImage"),
         }
+        # A segment's own name and how it joins the one before it are part of the plan,
+        # not decoration; a package that drops them cannot be re-imported as the same
+        # project.
+        for key in ("name", "stitch", "lora"):
+            if step.get(key) is not None:
+                row[key] = step.get(key)
         plan.append(row)
 
     project = {
@@ -61,6 +74,9 @@ def export(record: dict, include_graphs: bool = True) -> bytes:
         "pluginVersion": __import__("h3relay").VERSION,
         "project": {
             "name": (record.get("numbering") or {}).get("prefix"),
+            "title": record.get("title"),
+            "description": record.get("description"),
+            "defaults": record.get("defaults") or {},
             "chainId": record.get("chainId"),
             "templateId": record.get("templateId"),
             "templateHash": record.get("templateHash"),
@@ -103,6 +119,7 @@ def load(data: bytes) -> tuple[dict, list[str]]:
     members = bundle.infolist()
     if len(members) > MAX_ENTRIES:
         raise ValueError("the package holds %d files; the limit is %d" % (len(members), MAX_ENTRIES))
+    total = 0
     for member in members:
         name = member.filename
         if not _safe_name(name):
@@ -111,6 +128,13 @@ def load(data: bytes) -> tuple[dict, list[str]]:
             raise ValueError("%r is a symbolic link; packages may not carry them" % name)
         if member.file_size > MAX_BYTES:
             raise ValueError("%r is too large to import" % name)
+        total += max(0, int(member.file_size))
+        if total > MAX_UNCOMPRESSED:
+            raise ValueError("the package unpacks to more than %d MB; it was refused before "
+                             "anything was read out of it" % (MAX_UNCOMPRESSED // (1024 * 1024)))
+        packed = int(member.compress_size or 0)
+        if member.file_size > 1024 * 1024 and (packed <= 0 or member.file_size / packed > MAX_RATIO):
+            raise ValueError("%r is compressed far beyond a real project file; refused" % name)
 
     try:
         raw = bundle.read("project.json")
@@ -151,6 +175,15 @@ def load(data: bytes) -> tuple[dict, list[str]]:
                 step["graph"] = json.loads(bundle.read(graph_name).decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
                 issues.append("第 %d 段的工作流读不出来，已跳过" % (position + 1))
+                continue
+            # Checked on arrival, not when the segment's turn comes: a package that
+            # would be refused at segment five should say so before it is saved.
+            for problem in graph.precheck(step["graph"], position + 1,
+                                          step.get("startImage") or None):
+                issues.append("第 %d 段：%s" % (position + 1, problem))
+    template_id = str(body.get("templateId") or "")
+    if template_id and template_id not in templates.BINDINGS:
+        issues.append("这个项目用的工作流本机没有：%s" % template_id)
     return {"project": body, "exportedAt": project.get("exportedAt"),
             "pluginVersion": project.get("pluginVersion")}, issues
 
@@ -254,10 +287,21 @@ def branch(record: dict, index: int, new_id: str) -> dict:
     plan = list(record.get("plan") or [])
     if not 1 <= index <= len(plan):
         raise ValueError("segment %d does not exist in this chain" % index)
+    if index >= len(plan):
+        # The last segment ends the chain: there is nothing after it to continue, and
+        # falling back to the whole plan (`plan[:]`) quietly restarted the project from
+        # segment 1 while the caller believed it had branched from the end.
+        raise ValueError("segment %d is the last one; branching needs a segment after it"
+                         % index)
     segs = record.get("segs") or []
     source = next((seg for seg in segs if seg.get("index") == index), None)
     if not source or source.get("state") != "done":
         raise ValueError("segment %d has not finished, so it has no tail to branch from" % index)
+    if source.get("stale"):
+        # Marked stale means a later re-run invalidated it: its tail frame belongs to a
+        # take the record no longer stands behind.
+        raise ValueError("segment %d was marked stale by a later re-run; re-run it or "
+                         "branch from a segment that is still current" % index)
 
     from . import tail as tails
 
@@ -265,7 +309,7 @@ def branch(record: dict, index: int, new_id: str) -> dict:
     if not start:
         raise ValueError("segment %d has no tail frame to branch from" % index)
 
-    remaining = plan[index:] or plan[:]
+    remaining = plan[index:]
     new_plan = json.loads(json.dumps(remaining))
     if new_plan:
         new_plan[0]["startImage"] = start

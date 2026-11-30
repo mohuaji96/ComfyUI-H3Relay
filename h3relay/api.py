@@ -48,6 +48,12 @@ CAPABILITIES = (
     "historyFilter",
     "archive",
     "diagnostics",
+    "healthDetail",
+    "draftEdit",
+    "draftSubmit",
+    "projectCopy",
+    "retryModes",
+    "eventReplay",
 )
 # Parameter ranges. A caller that sends 0 or a negative width used to reach ComfyUI and
 # fail there, after a queue slot had already been spent on it.
@@ -123,8 +129,11 @@ def _info() -> dict:
         "refSlots": {template_id: templates.ref_slot_count(template_id)
                      for template_id in templates.relay_supported()},
         "busy": runner.RUNNER.active is not None,
-        "queue": [record["chainId"] for record in runner.RUNNER.ordered()
-                  if record["state"] in (store.QUEUED, store.RUNNING)],
+        # The same order the loop will actually pick from. Listing it by creation time
+        # made the panel's queue promise something the scheduler had already reordered.
+        "queue": [record["chainId"] for record in runner.RUNNER.launch_order()
+                  if record["state"] in (store.QUEUED, store.RUNNING)
+                  and not record.get("archived")],
         "diskFreeBytes": config.disk_free_bytes(),
         "tailBackoffMs": list(frame.BACKOFF_MS),
         "maxEdge": frame.MAX_EDGE,
@@ -181,12 +190,50 @@ async def health(request):
     free = config.disk_free_bytes()
     if 0 <= free < MIN_FREE_BYTES:
         warnings.append("only %.1f GB free on the output drive" % (free / 1024 ** 3))
+    records = runner.RUNNER.ordered()
+    needs_review = sum(1 for record in records if record.get("needsReview"))
+    storage_failed = sum(1 for record in records if record.get("storageFailed"))
+    unknown = sum(1 for record in records for seg in record.get("segs") or []
+                  if seg.get("state") == "unknown")
+    waiting = sum(1 for record in records
+                  if record.get("state") in (store.QUEUED, store.PAUSED))
+    if needs_review:
+        warnings.append("%d chain(s) are waiting for a person (needsReview)" % needs_review)
+    if storage_failed:
+        warnings.append("%d chain(s) could not be recorded and are protected" % storage_failed)
+    if unknown:
+        warnings.append("%d segment(s) have an unknown outcome" % unknown)
+    # Read-only probes: they answer "can this install see the queue at all", and never
+    # trigger recovery or touch a chain.
+    queue_readable = True
+    history_readable = True
+    try:
+        runner._queue().get_current_queue_volatile()
+    except Exception:
+        queue_readable = False
+        warnings.append("ComfyUI's queue cannot be read from here")
+    try:
+        runner._queue().get_history()
+    except Exception:
+        history_readable = False
+        warnings.append("ComfyUI's history cannot be read from here")
+    probe_tools = integrity.tools()
+    if not probe_tools.get("ffprobe") and not probe_tools.get("ffmpeg"):
+        warnings.append("neither ffprobe nor ffmpeg was found; produced files stay unchecked")
     return _json({
         "ok": not warnings,
         "version": VERSION,
         "warnings": warnings,
         "unreadable": broken,
-        "chains": len(runner.RUNNER.ordered()),
+        "chains": len(records),
+        "waiting": waiting,
+        "needsReview": needs_review,
+        "storageFailed": storage_failed,
+        "unknownSegments": unknown,
+        "queueReadable": queue_readable,
+        "historyReadable": history_readable,
+        "tools": probe_tools,
+        "lastStorageError": runner.RUNNER.load_error(),
         "active": runner.RUNNER.active,
         "diskFreeBytes": free,
         "recordsBytes": store.usage_bytes(),
@@ -328,7 +375,7 @@ async def create_chain(request):
         # A caller-built graph is checked here, at acceptance, not when its turn comes:
         # a graph that will be refused at segment five must not cost four segments first.
         if body_graph:
-            problems = graph.precheck(body_graph, number)
+            problems = graph.precheck(body_graph, number, start_image or None)
             if problems:
                 return _bad("graph_broken", "segment %d: %s" % (number, "; ".join(problems)))
         steps.append({
@@ -492,11 +539,12 @@ def _unique_prefix(raw: str) -> str:
 
 
 def _position(chain_id: str) -> int:
+    """How many waiting chains are actually ahead of this one in the launch order."""
     ahead = 0
-    for record in runner.RUNNER.ordered():
+    for record in runner.RUNNER.launch_order():
         if record["chainId"] == chain_id:
             return ahead
-        if record["state"] in (store.QUEUED, store.RUNNING):
+        if record["state"] in (store.QUEUED, store.RUNNING) and not record.get("archived"):
             ahead += 1
     return ahead
 
@@ -595,11 +643,12 @@ async def _set_priority(request, chain_id: str):
     record = runner.RUNNER.get(chain_id)
     if not record:
         return _json({"error": "unknown_chain"}, 404)
-    if record["state"] not in (store.QUEUED, store.PAUSED):
+    if record["state"] != store.QUEUED:
         # Only a chain that has not started can move. Reordering one that is already
-        # generating would promise the phone something the GPU cannot deliver.
+        # generating would promise the phone something the GPU cannot deliver, and a
+        # paused chain may be halfway through its segments.
         return _json({"error": "not_queued",
-                      "message": "only a queued or paused chain can change priority"}, 409)
+                      "message": "only a chain that has not started can change priority"}, 409)
     try:
         scheduler.set_priority(record, value)
     except ValueError as error:
@@ -671,7 +720,12 @@ def _index_of(request) -> int:
 
 
 async def segment_retry(request):
-    """Runs one segment — and everything after it — again."""
+    """Runs one segment again — by itself, or with everything after it.
+
+    `mode` is required once something after the target has finished: re-running the
+    tail of a chain is GPU time the user has to agree to, not a side effect of fixing
+    one segment.
+    """
     off = _off(request)
     if off:
         return off
@@ -679,8 +733,14 @@ async def segment_retry(request):
     index = _index_of(request)
     if index < 1:
         return _bad("bad_segment", "the segment index must be 1 or more")
+    body, error = await _body(request)
+    if error is not None:
+        return error
+    mode = body.get("mode")
+    if mode is not None and mode not in runner.RETRY_MODES:
+        return _bad("bad_mode", "mode must be one of %s" % ", ".join(runner.RETRY_MODES))
     try:
-        outcome = runner.RUNNER.retry_segment(chain_id, index)
+        outcome = runner.RUNNER.retry_segment(chain_id, index, mode)
     except runner.StorageUnavailable as error:
         return _json({"error": "storage_unavailable", "message": str(error)}, 503)
     if outcome.get("reason") == "unknown_chain":
@@ -806,12 +866,37 @@ async def history_list(request):
     except ValueError:
         return _bad("bad_page", "limit and offset must be whole numbers")
     archived = str(request.query.get("archived") or "").lower()
+    window = {}
+    for name in ("since", "until"):
+        raw = request.query.get(name)
+        if raw in (None, ""):
+            continue
+        try:
+            value = int(raw)
+        except ValueError:
+            return _bad("bad_%s" % name, "%s must be a millisecond timestamp" % name)
+        if value < 0:
+            return _bad("bad_%s" % name, "%s must not be negative" % name)
+        window[name] = value
+    attention = None
+    raw_attention = request.query.get("attention")
+    if raw_attention not in (None, ""):
+        text = str(raw_attention).strip().lower()
+        if text in ("1", "true", "yes", "only"):
+            attention = True
+        elif text in ("0", "false", "no"):
+            attention = False
+        else:
+            return _bad("bad_attention", "attention must be true or false")
     page, total = history.query(
         runner.RUNNER.ordered(),
         q=request.query.get("q"),
         status=request.query.get("status"),
         template=request.query.get("template"),
         archived=archived if archived in ("all", "only") else "hide",
+        since=window.get("since"),
+        until=window.get("until"),
+        attention=attention,
         limit=limit,
         offset=offset,
     )
@@ -968,6 +1053,236 @@ async def draft_delete(request):
     return _json({"chainId": draft_id, "removed": True})
 
 
+async def draft_detail(request):
+    """One draft with its plan, so an imported or branched project can be edited."""
+    off = _off(request)
+    if off:
+        return off
+    draft = projects.get_draft(request.match_info.get("draft_id", ""))
+    if not draft:
+        return _json({"error": "unknown_draft"}, 404)
+    return _json(store.summary(draft, with_segments=True))
+
+
+async def draft_update(request):
+    """Edits a draft. Only the fields a person is allowed to decide are taken.
+
+    A draft is a project that has not run: its numbering, policy and plan can still be
+    changed, but its identity, its state machine and its segment rows belong to the
+    plugin. Editing those through this route would produce a record that never went
+    through the checks above.
+    """
+    off = _off(request)
+    if off:
+        return off
+    draft_id = request.match_info.get("draft_id", "")
+    draft = projects.get_draft(draft_id)
+    if not draft:
+        return _json({"error": "unknown_draft"}, 404)
+    body, error = await _body(request)
+    if error is not None:
+        return error
+    unknown = sorted(set(body) - set(projects.EDITABLE))
+    if unknown:
+        return _bad("bad_field", "these fields cannot be edited on a draft: %s"
+                    % ", ".join(unknown))
+    plan = body.get("plan")
+    if plan is not None:
+        if not isinstance(plan, list) or not 1 <= len(plan) <= MAX_SEGMENTS:
+            return _bad("bad_plan", "plan must be a list of 1 to %d segments" % MAX_SEGMENTS)
+        for position, step in enumerate(plan, start=1):
+            if not isinstance(step, dict):
+                return _bad("bad_plan", "segment %d is not an object" % position)
+            prompt = step.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                return _bad("bad_plan", "segment %d has no prompt" % position)
+            params = step.get("params") or {}
+            if not isinstance(params, dict):
+                return _bad("bad_plan", "segment %d params is not an object" % position)
+            for key in PARAM_RANGES:
+                if key in params and params[key] is not None:
+                    reason = _checked_number(params[key], key)
+                    if reason:
+                        return _bad("bad_plan", "segment %d params.%s %s" % (position, key, reason))
+            built = step.get("graph")
+            if built is not None and not isinstance(built, dict):
+                return _bad("bad_plan", "segment %d graph is not an object" % position)
+            if built:
+                problems = graph.precheck(built, position, step.get("startImage") or None)
+                if problems:
+                    return _bad("graph_broken", "segment %d: %s" % (position, "; ".join(problems)))
+            raw_references = step.get("references")
+            if raw_references is not None:
+                if not isinstance(raw_references, list):
+                    return _bad("bad_plan", "segment %d references is not a list" % position)
+                for picture in raw_references:
+                    if not isinstance(picture, str):
+                        return _bad("bad_plan", "segment %d references holds a %s"
+                                    % (position, type(picture).__name__))
+                    reason = graph.outside_input(picture)
+                    if reason:
+                        return _bad("reference_missing", "segment %d: %s" % (position, reason))
+        draft["plan"] = plan
+        draft["segments"] = len(plan)
+        draft["segs"] = [{"index": item + 1, "state": "pending"} for item in range(len(plan))]
+    numbering = body.get("numbering")
+    if numbering is not None:
+        if not isinstance(numbering, dict):
+            return _bad("bad_numbering", "numbering must be an object")
+        prefix = numbering.get("prefix")
+        if prefix is not None and not isinstance(prefix, str):
+            return _bad("bad_numbering", "numbering.prefix must be a string")
+        draft["numbering"] = numbering
+    policy = body.get("policy")
+    if policy is not None:
+        if not isinstance(policy, dict):
+            return _bad("bad_policy", "policy must be an object")
+        timeout = policy.get("segmentTimeoutSec")
+        if timeout is not None:
+            if not _is_number(timeout) or timeout <= 0:
+                return _bad("bad_policy", "policy.segmentTimeoutSec must be a positive number")
+            if not runner.MIN_SEGMENT_TIMEOUT <= float(timeout) <= runner.MAX_SEGMENT_TIMEOUT:
+                return _bad("bad_policy", "policy.segmentTimeoutSec must be between %d and %d seconds"
+                            % (runner.MIN_SEGMENT_TIMEOUT, runner.MAX_SEGMENT_TIMEOUT))
+        draft["policy"] = policy
+    for key in ("title", "description"):
+        if key in body:
+            value = body.get(key)
+            if value is not None and not isinstance(value, str):
+                return _bad("bad_%s" % key, "%s must be a string" % key)
+            draft[key] = value
+    if "defaults" in body:
+        if body["defaults"] is not None and not isinstance(body["defaults"], dict):
+            return _bad("bad_defaults", "defaults must be an object")
+        draft["defaults"] = body["defaults"] or {}
+    if "stitch" in body:
+        if body["stitch"] is not None and not isinstance(body["stitch"], dict):
+            return _bad("bad_stitch", "stitch must be an object")
+        draft["stitch"] = body["stitch"] or {}
+    try:
+        projects.save_draft(draft)
+    except OSError as error:
+        return _json({"error": "store_failed", "message": str(error)}, 500)
+    return _json(store.summary(draft, with_segments=True))
+
+
+async def draft_submit(request):
+    """Turns a draft into a real chain and puts it in the queue.
+
+    Everything the create route checks is checked again here, because a draft may have
+    been edited (or imported) since: the same text arriving a second time should not be
+    the only thing standing between a broken plan and the GPU.
+    """
+    off = _off(request)
+    if off:
+        return off
+    draft_id = request.match_info.get("draft_id", "")
+    draft = projects.get_draft(draft_id)
+    if not draft:
+        return _json({"error": "unknown_draft"}, 404)
+    body, error = await _body(request)
+    if error is not None:
+        return error
+    plan = list(draft.get("plan") or [])
+    if not plan or len(plan) > MAX_SEGMENTS:
+        return _bad("bad_plan", "this draft has no segments to run")
+    template_id = str(draft.get("templateId") or "")
+    graph_only = all(isinstance(step.get("graph"), dict) and step.get("graph") for step in plan)
+    if not graph_only:
+        if template_id not in templates.BINDINGS:
+            return _json({"error": "template_unknown",
+                          "message": "this draft uses a workflow this server does not have: %s"
+                                     % (template_id or "(none)")}, 409)
+        if not templates.relay_capable(template_id):
+            return _json({"error": "template_no_relay",
+                          "message": "this workflow cannot run a chain"}, 409)
+        problems = templates.check(template_id)
+        if problems:
+            return _json({"error": "template_broken", "message": "; ".join(problems)}, 409)
+    for position, step in enumerate(plan, start=1):
+        built = step.get("graph")
+        if built:
+            problems = graph.precheck(built, position, step.get("startImage") or None)
+            if problems:
+                return _bad("graph_broken", "segment %d: %s" % (position, "; ".join(problems)))
+        else:
+            for picture in step.get("references") or []:
+                reason = graph.outside_input(picture)
+                if reason:
+                    return _bad("reference_missing", "segment %d: %s" % (position, reason))
+        start_image = step.get("startImage")
+        if start_image:
+            reason = graph.outside_input(start_image)
+            if reason:
+                return _bad("start_missing", "segment %d: %s" % (position, reason))
+    free = config.disk_free_bytes()
+    if free >= 0 and free < MIN_FREE_BYTES:
+        return _json({"error": "disk_full",
+                      "message": "only %.1f GB free on the output drive" % (free / 1024 ** 3)}, 409)
+
+    chain_id = body.get("chainId")
+    if chain_id is None:
+        chain_id = "chain-%s" % str(uuid.uuid4())[:12]
+    if not isinstance(chain_id, str) or not store.valid_id(chain_id):
+        return _bad("bad_chain_id", "chainId must be 1-64 characters: letters, digits, _ . -")
+    if chain_id.startswith("draft-") or chain_id.startswith("branch-"):
+        return _bad("bad_chain_id", "pick a chain id that is not the draft's own")
+    if runner.RUNNER.get(chain_id):
+        return _json({"error": "duplicate_chain",
+                      "message": "chainId %s is already in use" % chain_id}, 409)
+
+    numbering = dict(draft.get("numbering") or {})
+    project = str(numbering.get("prefix") or "").strip() or store._chain_name(draft)
+    numbering["prefix"] = _unique_prefix(project)
+    numbering["auto"] = True
+    record = store.new_record(chain_id, template_id, draft.get("templateHash") or "",
+                              plan, numbering, dict(draft.get("policy") or {}))
+    for key in ("title", "description", "defaults", "stitch", "parentChainId",
+                "parentSegmentIndex", "branchStart"):
+        if draft.get(key) is not None:
+            record[key] = draft[key]
+    record["planHash"] = _plan_digest(template_id, str(draft.get("templateHash") or ""),
+                                      plan, numbering, record.get("policy") or {})
+    record["planHashVersion"] = PLAN_DIGEST_VERSION
+    try:
+        runner.RUNNER.add(record)
+    except Exception as error_text:
+        LOGGER.exception("could not store chain %s from draft %s", chain_id, draft_id)
+        return _json({"error": "store_failed",
+                      "message": "the chain could not be written to disk: %s" % error_text}, 500)
+    # Only now is the draft redundant: its content lives in chains/ and is being run.
+    try:
+        projects.drop_draft(draft_id)
+    except OSError:
+        pass
+    runner.RUNNER.ensure_started()
+    return _json({"accepted": True, "chainId": chain_id, "project": numbering["prefix"],
+                  "segments": len(plan), "queuePosition": _position(chain_id),
+                  "fromDraft": draft_id})
+
+
+async def project_copy(request):
+    """A second project from an existing one, as a draft. Nothing of the first moves."""
+    off = _off(request)
+    if off:
+        return off
+    body, error = await _body(request)
+    if error is not None:
+        return error
+    chain_id = body.get("chainId")
+    record = runner.RUNNER.get(chain_id) if isinstance(chain_id, str) else None
+    if not record:
+        return _json({"error": "unknown_chain"}, 404)
+    new_id = "copy-%s" % str(uuid.uuid4())[:12]
+    clone = projects.copy(record, new_id)
+    try:
+        projects.save_draft(clone)
+    except OSError as error_text:
+        return _json({"error": "store_failed", "message": str(error_text)}, 500)
+    return _json({"draft": True, "chainId": clone["chainId"], "segments": clone["segments"],
+                  "copiedFrom": record.get("chainId"), "project": store._chain_name(clone)})
+
+
 async def chain_branch(request):
     """Starts a new project from a finished segment's tail."""
     off = _off(request)
@@ -993,10 +1308,13 @@ async def chain_branch(request):
 
 def _refused(outcome: dict):
     reason = outcome.get("reason")
-    status = 409 if reason in ("still_running", "protected", "no_video") else 400
-    return _json({"error": reason or "refused",
-                  "message": outcome.get("message") or _REASONS.get(reason, "the request was refused")},
-                 status)
+    status = 409 if reason in ("still_running", "protected", "no_video", "archived",
+                               "mode_required") else 400
+    payload = {"error": reason or "refused",
+               "message": outcome.get("message") or _REASONS.get(reason, "the request was refused")}
+    if outcome.get("following"):
+        payload["following"] = outcome["following"]
+    return _json(payload, status)
 
 
 _REASONS = {
@@ -1004,6 +1322,8 @@ _REASONS = {
     "bad_segment": "that segment number is not part of this chain",
     "no_video": "this segment has no video to cut a tail from",
     "protected": "this chain needs review and cannot be changed in bulk",
+    "archived": "this chain is archived; unarchive it before re-running",
+    "mode_required": "segments after this one are finished; choose what to re-run",
 }
 
 
@@ -1043,7 +1363,11 @@ def register_routes() -> None:
     routes.post("/h3relay/project/export")(project_export)
     routes.post("/h3relay/project/import")(project_import)
     routes.get("/h3relay/drafts")(drafts_list)
+    routes.get("/h3relay/drafts/{draft_id}")(draft_detail)
+    routes.patch("/h3relay/drafts/{draft_id}")(draft_update)
+    routes.post("/h3relay/drafts/{draft_id}/submit")(draft_submit)
     routes.delete("/h3relay/drafts/{draft_id}")(draft_delete)
+    routes.post("/h3relay/project/copy")(project_copy)
     # Registered before the `{action}` catch-all: aiohttp matches in order, and a chain
     # id named "events" or "segments" would otherwise be swallowed by it.
     routes.get("/h3relay/chain/{chain_id}")(chain_status)

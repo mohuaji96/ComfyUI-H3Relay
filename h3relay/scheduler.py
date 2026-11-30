@@ -20,9 +20,17 @@ def priority(record: dict) -> int:
 
 
 def set_priority(record: dict, value) -> dict:
-    """Only a chain that has not started may be reordered."""
-    if record.get("state") not in ("queued", "paused"):
+    """Only a chain that has not started may be reordered.
+
+    A paused chain is not "not started": it may have finished four segments and be
+    waiting halfway through the fifth. Calling that a new job would let the sidebar
+    present a reorder as if nothing had run yet.
+    """
+    if record.get("state") != "queued":
         raise ValueError("only a chain that has not started can be reordered")
+    if any(seg.get("state") != "pending" or seg.get("promptId") or seg.get("attempts")
+           for seg in record.get("segs") or []):
+        raise ValueError("this chain has already been worked on, so it cannot be reordered")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("priority must be a whole number")
     number = int(value)

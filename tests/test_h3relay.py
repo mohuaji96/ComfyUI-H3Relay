@@ -732,12 +732,54 @@ class TailVersionTests(Scratch):
         self.assertEqual([v["id"] for v in seg["tailVersions"]], ["v001", "v002"])
         self.assertTrue(os.path.isfile(first), "the older tail was overwritten")
         self.assertEqual(seg["activeTailVersionId"], "v002")
-        self.assertEqual(tails.path_of(seg), "h3_tails/c1/v002.png")
+        self.assertEqual(tails.path_of(seg), "h3_tails/c1/segment_001/v002.png")
+
+    def test_two_segments_do_not_share_a_tail_file(self):
+        from h3relay import tail as tails
+        one = {"index": 1, "tailVersions": []}
+        two = {"index": 2, "tailVersions": []}
+        self.assertNotEqual(tails.relative("c1", one, "v001"),
+                            tails.relative("c1", two, "v001"))
+        one_id, one_path = tails.reserve("c1", one, "auto")
+        two_id, two_path = tails.reserve("c1", two, "auto")
+        self.assertEqual((one_id, two_id), ("v001", "v001"))
+        self.assertNotEqual(one_path, two_path)
+        with open(one_path, "wb") as handle:
+            handle.write(b"first")
+        with open(two_path, "wb") as handle:
+            handle.write(b"second")
+        with open(one_path, "rb") as handle:
+            self.assertEqual(handle.read(), b"first")
+
+    def test_a_number_is_never_reissued(self):
+        from h3relay import tail as tails
+        seg = {"index": 1, "tailVersions": [{"id": "v001"}, {"id": "v002"}]}
+        self.assertEqual(tails.next_id("c1", seg), "v003")
+        # A version dropped from the record still owns its number: the file is there.
+        only = {"index": 1, "tailVersions": []}
+        _vid, path = tails.reserve("c1", only, "auto")
+        with open(path, "wb") as handle:
+            handle.write(b"x")
+        self.assertEqual(tails.next_id("c1", only), "v002")
+
+    def test_an_empty_tail_file_is_not_recorded(self):
+        from h3relay import tail as tails
+        seg = {"index": 1, "tailVersions": []}
+        version_id, path = tails.reserve("c1", seg, "auto")
+        with self.assertRaises(OSError):
+            tails.register("c1", seg, version_id, "auto")
+        self.assertEqual(seg["tailVersions"], [])
+        with open(path, "wb") as handle:
+            handle.write(b"pixels")
+        tails.register("c1", seg, version_id, "auto")
+        self.assertEqual(seg["activeTailVersionId"], version_id)
 
     def test_a_legacy_tail_is_still_readable(self):
         from h3relay import tail as tails
         seg = {"index": 1, "tail": {"path": "/tmp/h3_tail_c1_01.png"}}
         self.assertEqual(tails.path_of(seg), "/tmp/h3_tail_c1_01.png")
+        # And the new one sits beside it rather than on top of it.
+        self.assertEqual(tails.relative("c1", seg, "v001"), "h3_tails/c1/segment_001/v001.png")
 
 
 class RetryTests(Scratch):
@@ -948,6 +990,226 @@ class CleanupTests(ApiTests):
         self.assertEqual(payload["refused"][0]["chainId"], "broken")
         self.assertEqual(payload["refused"][0]["reason"], "protected")
         self.assertTrue(os.path.exists(os.path.join(self.folder, "broken.json")))
+
+
+class RetryModeTests(Scratch):
+    """Re-running one segment must not silently re-run the whole tail of a chain."""
+
+    def prepared(self, count=3, done_all=True):
+        case = self.case()
+        record = store.save(self.record(count=count))
+        case.records[record["chainId"]] = record
+        record["segments"] = count
+        for position, seg in enumerate(record["segs"]):
+            seg["state"] = runner.SEG_DONE if done_all else runner.SEG_PENDING
+            seg["video"] = "v%d.mp4" % (position + 1)
+        record["state"] = store.DONE
+        return case, record
+
+    def test_one_finished_segment_after_the_target_needs_a_mode(self):
+        case, record = self.prepared()
+        with mock.patch.object(case, "ensure_started", lambda: None):
+            outcome = case.retry_segment(record["chainId"], 2)
+        self.assertFalse(outcome["ok"])
+        self.assertEqual(outcome["reason"], "mode_required")
+        self.assertEqual(outcome["following"], [3])
+        # Nothing was touched: a refused retry must not have reset a single row.
+        self.assertEqual([seg["state"] for seg in record["segs"]],
+                         [runner.SEG_DONE] * 3)
+
+    def test_target_only_keeps_the_finished_segment_but_marks_it_stale(self):
+        case, record = self.prepared()
+        with mock.patch.object(case, "ensure_started", lambda: None):
+            outcome = case.retry_segment(record["chainId"], 2, "target_only")
+        self.assertTrue(outcome["ok"])
+        self.assertEqual(record["segs"][1]["state"], runner.SEG_PENDING)
+        self.assertEqual(record["segs"][2]["state"], runner.SEG_DONE)
+        self.assertTrue(record["segs"][2]["stale"])
+
+    def test_target_and_following_resets_everything_after_it(self):
+        case, record = self.prepared()
+        with mock.patch.object(case, "ensure_started", lambda: None):
+            outcome = case.retry_segment(record["chainId"], 2, "target_and_following")
+        self.assertTrue(outcome["ok"])
+        self.assertEqual([seg["state"] for seg in record["segs"]],
+                         [runner.SEG_DONE, runner.SEG_PENDING, runner.SEG_PENDING])
+
+    def test_an_archived_chain_is_refused(self):
+        case, record = self.prepared()
+        record["archived"] = True
+        outcome = case.retry_segment(record["chainId"], 2, "target_only")
+        self.assertFalse(outcome["ok"])
+        self.assertEqual(outcome["reason"], "archived")
+
+    def test_a_protected_chain_is_refused(self):
+        case, record = self.prepared()
+        record["needsReview"] = True
+        outcome = case.retry_segment(record["chainId"], 1, "target_only")
+        self.assertFalse(outcome["ok"])
+        self.assertEqual(outcome["reason"], "protected")
+
+
+class CancelAfterFinishTests(Scratch):
+    """A hard stop that arrives after the prompt finished must keep its video."""
+
+    def test_a_finished_prompt_is_not_relabelled_stopped(self):
+        case = self.case()
+        record = store.save(self.record(count=1))
+        case.records[record["chainId"]] = record
+        record["state"] = store.RUNNING
+        record["segs"][0].update({"state": runner.SEG_RUNNING, "promptId": "p1"})
+        with mock.patch.object(runner, "_history",
+                               lambda pid: (runner.FOUND, {"status": {"status_str": "success"}})):
+            outcome = case.stop(record["chainId"], True)
+        # Still running with the stop recorded: the loop collects the video first.
+        self.assertEqual(outcome["state"], store.RUNNING)
+        self.assertTrue(outcome["stopRequested"])
+        self.assertFalse(outcome["cancelRequested"])
+        self.assertEqual(record["segs"][0]["state"], runner.SEG_RUNNING)
+
+    def test_the_loop_adopts_the_video_and_then_stops(self):
+        case = self.case()
+        record = store.save(self.record(count=1))
+        case.records[record["chainId"]] = record
+        record["state"] = store.RUNNING
+        record["cancelRequested"] = True
+        record["segs"][0].update({"state": runner.SEG_RUNNING, "promptId": "p1"})
+        adopted = []
+        with mock.patch.object(runner, "_history",
+                               lambda pid: (runner.FOUND, {"status": {"status_str": "success"}})), \
+                mock.patch.object(case, "_adopt_video",
+                                  lambda rec, seg, entry: adopted.append(seg["index"]) or True):
+            case._reconcile_cancels()
+        self.assertEqual(adopted, [1])
+        self.assertEqual(record["state"], store.STOPPED)
+        self.assertEqual(record["segs"][0]["state"], runner.SEG_STOPPED)
+
+
+class RestartExtractTests(Scratch):
+    def test_a_restart_that_finds_the_video_recovers_the_tail(self):
+        case = self.case()
+        record = store.save(self.record(count=2))
+        case.records[record["chainId"]] = record
+        seg = record["segs"][0]
+        seg.update({"state": runner.SEG_EXTRACTING, "promptId": "p-old",
+                    "video": "one.mp4", "videoType": "output", "videoName": "one.mp4"})
+        with open(os.path.join(self.out, "one.mp4"), "wb") as handle:
+            handle.write(b"v")
+        record["state"] = store.RUNNING
+        store.save(record)
+        case._loaded = False
+        with mock.patch.object(case, "ensure_started", lambda: None):
+            case.resume_all()
+        loaded = case.get(record["chainId"])
+        self.assertTrue(loaded["segs"][0].get("restartHaveVideo"))
+        self.assertEqual(case._resolve_restart(loaded, loaded["segs"][0]), "extract")
+
+
+class PriorityTests(Scratch):
+    def test_priority_is_refused_once_the_chain_has_started(self):
+        from h3relay import scheduler
+        record = self.record(count=2)
+        record["state"] = store.QUEUED
+        record["segs"][0]["attempts"] = [{"kind": "manual_retry"}]
+        with self.assertRaises(ValueError):
+            scheduler.set_priority(record, 2)
+
+
+class VerifyPersistenceTests(Scratch):
+    def test_a_check_that_cannot_be_written_is_not_reported_as_done(self):
+        case = self.case()
+        record = store.save(self.record(count=1))
+        case.records[record["chainId"]] = record
+        record["segs"][0].update({"state": runner.SEG_DONE, "video": "one.mp4",
+                                  "videoName": "one.mp4", "videoType": "output"})
+        with open(os.path.join(self.out, "one.mp4"), "wb") as handle:
+            handle.write(b"v")
+        with mock.patch.object(store, "save", side_effect=OSError("read-only")):
+            with self.assertRaises(runner.StorageUnavailable):
+                case.verify_segment(record["chainId"], 1)
+
+
+class ProjectShapeTests(Scratch):
+    def test_branch_refuses_the_last_segment(self):
+        from h3relay import projects
+        record = store.save(self.record(count=2))
+        for seg in record["segs"]:
+            seg["state"] = runner.SEG_DONE
+        with self.assertRaises(ValueError):
+            projects.branch(record, 2, "b1")
+
+    def test_branch_refuses_a_stale_segment(self):
+        from h3relay import projects
+        record = store.save(self.record(count=3))
+        for seg in record["segs"]:
+            seg["state"] = runner.SEG_DONE
+        record["segs"][0]["tail"] = {"path": "h3_tails/c1/segment_001/v001.png"}
+        record["segs"][0]["stale"] = True
+        with self.assertRaises(ValueError):
+            projects.branch(record, 1, "b1")
+
+    def test_copy_starts_from_a_clean_record(self):
+        from h3relay import projects
+        record = store.save(self.record(count=2))
+        record["segs"][0].update({"state": runner.SEG_DONE, "promptId": "p1",
+                                  "video": "one.mp4", "tailVersions": [{"id": "v001"}]})
+        clone = projects.copy(record, "copy1")
+        self.assertEqual(clone["chainId"], "copy1")
+        self.assertEqual(clone["state"], "draft")
+        for seg in clone["segs"]:
+            self.assertEqual(seg["state"], "pending")
+            self.assertIsNone(seg["promptId"])
+            self.assertIsNone(seg["video"])
+            self.assertEqual(seg["tailVersions"], [])
+
+    def test_a_small_package_that_expands_too_far_is_refused(self):
+        import io
+        import zipfile
+        from h3relay import projects
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as bundle:
+            bundle.writestr("project.json", "{}")
+            bundle.writestr("graphs/01.json", b"\0" * (1024 * 1024 + 1))
+        with self.assertRaises(ValueError):
+            projects.load(buffer.getvalue())
+
+
+class DraftEditTests(ApiTests):
+    def draft(self, template="itv_h3_mobile_r2v"):
+        from h3relay import projects
+        self.patches.append(mock.patch.object(projects, "drafts_dir", lambda: self.folder))
+        self.patches[-1].start()
+        record = projects.as_draft({"project": {"templateId": template,
+                                                "plan": [{"prompt": "a", "references": []}]}},
+                                   "draft-abc")
+        projects.save_draft(record)
+        return projects
+
+    def test_a_draft_field_outside_the_editable_set_is_refused(self):
+        self.draft()
+        response = asyncio.run(self.api.draft_update(
+            self.Request({"state": "running"}, match={"draft_id": "draft-abc"})))
+        self.assertEqual(response.status, 400)
+        self.assertEqual(self.body(response)["error"], "bad_field")
+
+    def test_a_draft_can_be_edited_and_read_back(self):
+        projects = self.draft()
+        response = asyncio.run(self.api.draft_update(
+            self.Request({"title": "第二版",
+                          "plan": [{"prompt": "b", "references": []}]},
+                         match={"draft_id": "draft-abc"})))
+        self.assertEqual(response.status, 200, response.text)
+        stored = projects.get_draft("draft-abc")
+        self.assertEqual(stored["title"], "第二版")
+        self.assertEqual(stored["plan"][0]["prompt"], "b")
+
+    def test_a_draft_that_names_an_unknown_workflow_is_refused(self):
+        self.draft(template="no_such_template")
+        response = asyncio.run(self.api.draft_submit(
+            self.Request({}, match={"draft_id": "draft-abc"})))
+        # Submitting must refuse instead of queueing a chain this server cannot run.
+        self.assertEqual(response.status, 409)
+        self.assertEqual(self.body(response)["error"], "template_unknown")
 
 
 if __name__ == "__main__":

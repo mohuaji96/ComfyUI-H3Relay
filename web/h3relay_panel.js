@@ -311,6 +311,8 @@ class RelayPanel {
         this.details = new Map();
         this.pendingStop = new Map();
         this.pendingDelete = new Map();
+        // Set only when the server refused a retry because the range is ambiguous.
+        this.modeAsk = null;
         // Off by default: an archived chain is kept, not shown. The toggle is the only
         // way back to it, which is what makes archiving useful instead of confusing.
         this.showArchived = false;
@@ -528,9 +530,50 @@ class RelayPanel {
             });
         } catch (error) {
             this.actionError.set(record.chainId, error.message || "操作失败");
-            return null;
+            return { failed: true, status: error.status, body: error.body || {} };
         } finally {
             this.details.delete(record.chainId);
+            await this.load();
+        }
+    }
+
+    /**
+     * Re-running one segment can mean two very different amounts of GPU time, and the
+     * server refuses to pick. The panel asks the same question the server does — after
+     * the refusal, so the answer covers the segments that are actually finished.
+     */
+    async retry(record, index) {
+        this.modeAsk = null;
+        const result = await this.segment(record, index, "retry");
+        if (result && result.failed && result.body && result.body.error === "mode_required") {
+            this.actionError.delete(record.chainId);
+            this.modeAsk = { chainId: record.chainId, index, following: result.body.following || [] };
+            this.paint();
+        }
+    }
+
+    async retryRange(record, index, mode) {
+        this.modeAsk = null;
+        await this.segment(record, index, "retry", { mode });
+    }
+
+    /** A second project from this one: a draft, so nothing of the original moves. */
+    async copyProject(record) {
+        this.actionError.delete(record.chainId);
+        try {
+            const result = await this.request("/h3relay/project/copy", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ chainId: record.chainId }),
+            });
+            this.notice = `已复制为草稿 ${result.chainId}`;
+            setTimeout(() => {
+                this.notice = "";
+                this.paint();
+            }, 4000);
+        } catch (error) {
+            this.actionError.set(record.chainId, error.message || "复制失败");
+        } finally {
             await this.load();
         }
     }
@@ -766,9 +809,13 @@ class RelayPanel {
                 const from = record.failedAt || record.segment || 1;
                 const again = el("button", "h3r-btn", "重跑本段");
                 again.title = `从第 ${from} 段重新生成；已经生成的视频和尾帧都保留`;
-                again.onclick = () => this.segment(record, from, "retry");
+                again.onclick = () => this.retry(record, from);
                 actions.append(again);
             }
+            const copy = el("button", "h3r-btn", "复制");
+            copy.title = "按这个项目另建一份草稿；原件不动";
+            copy.onclick = () => this.copyProject(record);
+            actions.append(copy);
             const put = el("button", "h3r-btn", record.archived ? "取消归档" : "归档");
             put.title = "归档只隐藏记录，不删任何文件";
             put.onclick = () => this.archive(record, !record.archived);
@@ -790,6 +837,26 @@ class RelayPanel {
         };
         actions.append(fold);
         card.append(actions);
+
+        const ask = this.modeAsk;
+        if (ask && ask.chainId === record.chainId) {
+            const row = el("div", "h3r-actions");
+            row.append(el("span", "h3r-hint",
+                `第 ${ask.index} 段之后已有 ${ask.following.length} 段完成，重跑范围：`));
+            const only = el("button", "h3r-btn", "只重跑这一段");
+            only.onclick = () => this.retryRange(record, ask.index, "target_only");
+            row.append(only);
+            const rest = el("button", "h3r-btn", "连同后面一起重跑");
+            rest.onclick = () => this.retryRange(record, ask.index, "target_and_following");
+            row.append(rest);
+            const cancel = el("button", "h3r-btn", "取消");
+            cancel.onclick = () => {
+                this.modeAsk = null;
+                this.paint();
+            };
+            row.append(cancel);
+            card.append(row);
+        }
 
         if (folded) card.append(this.buildDetail(record, cached));
         return card;
@@ -902,7 +969,7 @@ class RelayPanel {
             if (idle && (seg.state === "failed" || seg.state === "stopped" || seg.state === "unknown")) {
                 const again = el("button", "h3r-mini", "重跑");
                 again.title = `从第 ${seg.index} 段重新生成`;
-                again.onclick = () => this.segment(record, seg.index, "retry");
+                again.onclick = () => this.retry(record, seg.index);
                 row.append(again);
             }
             box.append(row);
