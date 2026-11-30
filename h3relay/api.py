@@ -15,11 +15,16 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
+import uuid
 
 from aiohttp import web
 
-from . import VERSION, config, frame, graph, runner, store, templates
+from . import VERSION, config, diagnostics, frame, graph, history, integrity
+from . import projects, runner, scheduler, store, stream, templates
+from . import tail as tails
+from . import events as events_module
 
 LOGGER = logging.getLogger("h3relay")
 REGISTERED = False
@@ -29,7 +34,31 @@ MAX_SEGMENTS = 48
 # older version is recomputed rather than compared, so an upgrade does not turn every
 # stored chain into a duplicate clash.
 PLAN_DIGEST_VERSION = 2
-ACTIONS = ("pause", "resume", "stop")
+ACTIONS = ("pause", "resume", "stop", "priority")
+# What this build can do, for clients that would otherwise guess from the version
+# string. Additive only: a name here means the route or field behind it exists.
+CAPABILITIES = (
+    "segmentRetry",
+    "tailReextract",
+    "manualTail",
+    "integrityCheck",
+    "projectImportExport",
+    "queuePriority",
+    "eventStream",
+    "historyFilter",
+    "archive",
+    "diagnostics",
+)
+# Parameter ranges. A caller that sends 0 or a negative width used to reach ComfyUI and
+# fail there, after a queue slot had already been spent on it.
+PARAM_RANGES = {
+    "width": (16, 8192),
+    "height": (16, 8192),
+    "steps": (1, 200),
+    "fps": (1, 240),
+    "multiple": (1, 64),
+    "seconds": (0.1, 600.0),
+}
 
 
 def _json(payload, status: int = 200):
@@ -73,6 +102,11 @@ def _plan_digest(template_id: str, template_hash: str, steps: list[dict], number
     return hashlib.sha256(body).hexdigest()
 
 
+def events_seq() -> int:
+    """The newest event sequence number this process has published."""
+    return int(stream.last_seq() or 0)
+
+
 def _info() -> dict:
     supported = templates.supported()
     return {
@@ -100,6 +134,15 @@ def _info() -> dict:
         # What the records themselves take, for the sidebar footer.
         "recordsBytes": store.usage_bytes(),
         "planDigestVersion": PLAN_DIGEST_VERSION,
+        # The list a client should test against instead of comparing version strings:
+        # a feature is available exactly when it is named here.
+        "capabilities": list(CAPABILITIES),
+        "schemaVersion": store.SCHEMA_VERSION,
+        "recordsError": runner.RUNNER.load_error(),
+        "scheduler": scheduler.snapshot(runner.RUNNER.records.values(),
+                                       runner.RUNNER.active),
+        "subscribers": stream.subscribers(),
+        "eventSeq": events_seq(),
     }
 
 
@@ -162,7 +205,25 @@ def _is_int(value) -> bool:
 
 
 def _is_number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    """A finite real number. NaN and Infinity are numbers to `isinstance` and to nothing else."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError):
+        # int too large for a double: `float(10 ** 400)` raises, and it raised out of
+        # the route, past the caller's own try block.
+        return False
+
+
+def _checked_number(value, key: str) -> str | None:
+    """Why this parameter is unusable, or None. Ranges are the node's, not the phone's."""
+    if not _is_number(value):
+        return "is not a finite number"
+    low, high = PARAM_RANGES[key]
+    if not low <= float(value) <= high:
+        return "must be between %s and %s" % (low, high)
+    return None
 
 
 async def create_chain(request):
@@ -202,7 +263,7 @@ async def create_chain(request):
         return _bad("bad_policy", "policy must be an object")
     timeout = policy.get("segmentTimeoutSec")
     if timeout is not None:
-        if not _is_number(timeout) or timeout <= 0 or timeout != timeout:
+        if not _is_number(timeout) or timeout <= 0:
             return _bad("bad_policy", "policy.segmentTimeoutSec must be a positive number of seconds")
         if not runner.MIN_SEGMENT_TIMEOUT <= float(timeout) <= runner.MAX_SEGMENT_TIMEOUT:
             return _bad("bad_policy", "policy.segmentTimeoutSec must be between %d and %d seconds"
@@ -231,11 +292,12 @@ async def create_chain(request):
             params = {}
         if not isinstance(params, dict):
             return _bad("bad_plan", "segment %d params is not an object" % number)
-        for key in ("width", "height", "steps", "fps", "multiple"):
-            if key in params and params[key] is not None and not _is_number(params[key]):
-                return _bad("bad_plan", "segment %d params.%s is not a number" % (number, key))
-        if "seconds" in params and params["seconds"] is not None and not _is_number(params["seconds"]):
-            return _bad("bad_plan", "segment %d params.seconds is not a number" % number)
+        for key in PARAM_RANGES:
+            if key not in params or params[key] is None:
+                continue
+            reason = _checked_number(params[key], key)
+            if reason:
+                return _bad("bad_plan", "segment %d params.%s %s" % (number, key, reason))
         seed = item.get("seed")
         if seed is not None and not _is_int(seed):
             return _bad("bad_plan", "segment %d seed is not a whole number" % number)
@@ -286,23 +348,37 @@ async def create_chain(request):
     existing = runner.RUNNER.get(chain_id)
     if existing:
         stored = existing.get("planHash")
+        legacy = False
         if existing.get("planHashVersion") == PLAN_DIGEST_VERSION:
             same = bool(stored) and stored == digest
         else:
-            # A 1.2.0 record only ever hashed the per-segment plan, and the project name
-            # it kept is the one *after* de-duplication (`proj-2`), not the one the phone
-            # sent. Comparing on the old formula is the only honest test; a match
-            # upgrades the record to the new one.
-            legacy = _legacy_digest(existing.get("plan") or [])
-            same = bool(stored) and stored == legacy
-            if same:
-                existing["planHash"] = digest
+            # A 1.2.0 record hashed the per-segment plan alone. Comparing on that formula
+            # is the only test available, but it says nothing about the template, the
+            # project name or the timeout — so a match is reported as a legacy match and
+            # the record is left exactly as it is. Rewriting its hash with the new digest
+            # would make the next call compare a new hash against a plan it never covered,
+            # which is how a different chain passed as a duplicate.
+            legacy = bool(stored) and stored == _legacy_digest(existing.get("plan") or [])
+            same = legacy
+            if legacy:
+                # Upgrade by hashing what the record itself holds — never by copying the
+                # request's digest over it. That copy is what made two different plans
+                # compare equal forever afterwards.
+                existing["planHash"] = _plan_digest(
+                    existing.get("templateId") or "",
+                    existing.get("templateHash") or "",
+                    existing.get("plan") or [],
+                    existing.get("numbering") or {},
+                    existing.get("policy") or {},
+                )
                 existing["planHashVersion"] = PLAN_DIGEST_VERSION
                 runner.RUNNER._save(existing)
         if not same:
             return _json({"error": "duplicate_mismatch",
-                          "message": "chainId %s is already used by a different plan" % chain_id}, 409)
+                          "message": "chainId %s is already used by a different plan" % chain_id,
+                          "planHashVersion": existing.get("planHashVersion") or 1}, 409)
         return _json({"accepted": True, "chainId": chain_id, "duplicate": True,
+                      "legacyHash": legacy,
                       "templates": existing.get("templateHash") or "",
                       "project": store._chain_name(existing),
                       "segments": existing.get("segments") or len(steps),
@@ -449,6 +525,10 @@ async def chain_list(request):
     limit = max(1, min(200, limit))
     offset = max(0, offset)
     records = runner.RUNNER.ordered()
+    if str(request.query.get("archived") or "").lower() not in ("all", "only", "1", "true"):
+        # Archived chains are kept, not deleted, and are hidden from the ordinary list:
+        # a sidebar that mixes them in is a sidebar nobody can read.
+        records = [record for record in records if not record.get("archived")]
     page = records[offset:offset + limit]
     return _json({
         "chains": [store.summary(record) for record in page],
@@ -490,6 +570,8 @@ async def _control(request, action: str):
         cancel, error = await _cancel_flag(request)
         if error is not None:
             return error
+    if action == "priority":
+        return await _set_priority(request, chain_id)
     if action == "pause":
         record = runner.RUNNER.pause(chain_id)
     elif action == "resume":
@@ -499,6 +581,33 @@ async def _control(request, action: str):
     if not record:
         return _json({"error": "unknown_chain"}, 404)
     runner.RUNNER.ensure_started()
+    return _json(store.summary(record))
+
+
+async def _set_priority(request, chain_id: str):
+    body, error = await _body(request)
+    if error is not None:
+        return error
+    value = body.get("priority")
+    if not _is_int(value):
+        return _bad("bad_priority", "priority must be a whole number from %d to %d"
+                    % (scheduler.MIN_PRIORITY, scheduler.MAX_PRIORITY))
+    record = runner.RUNNER.get(chain_id)
+    if not record:
+        return _json({"error": "unknown_chain"}, 404)
+    if record["state"] not in (store.QUEUED, store.PAUSED):
+        # Only a chain that has not started can move. Reordering one that is already
+        # generating would promise the phone something the GPU cannot deliver.
+        return _json({"error": "not_queued",
+                      "message": "only a queued or paused chain can change priority"}, 409)
+    try:
+        scheduler.set_priority(record, value)
+    except ValueError as error:
+        return _bad("bad_priority", str(error))
+    try:
+        runner.RUNNER.require(record)
+    except runner.StorageUnavailable as error:
+        return _json({"error": "storage_unavailable", "message": str(error)}, 503)
     return _json(store.summary(record))
 
 
@@ -554,6 +663,369 @@ async def chain_delete(request):
                   "files": outcome.get("files") or [], "skipped": outcome.get("skipped") or []})
 
 
+def _index_of(request) -> int:
+    try:
+        return int(request.match_info.get("index") or 0)
+    except ValueError:
+        return 0
+
+
+async def segment_retry(request):
+    """Runs one segment — and everything after it — again."""
+    off = _off(request)
+    if off:
+        return off
+    chain_id = request.match_info.get("chain_id", "")
+    index = _index_of(request)
+    if index < 1:
+        return _bad("bad_segment", "the segment index must be 1 or more")
+    try:
+        outcome = runner.RUNNER.retry_segment(chain_id, index)
+    except runner.StorageUnavailable as error:
+        return _json({"error": "storage_unavailable", "message": str(error)}, 503)
+    if outcome.get("reason") == "unknown_chain":
+        return _json({"error": "unknown_chain"}, 404)
+    if not outcome.get("ok"):
+        return _refused(outcome)
+    return _json(outcome["chain"])
+
+
+async def segment_tail(request):
+    """Uses a picture from the input folder as this segment's last frame."""
+    off = _off(request)
+    if off:
+        return off
+    body, error = await _body(request)
+    if error is not None:
+        return error
+    image = body.get("image")
+    if not isinstance(image, str) or not image.strip():
+        return _bad("bad_image", "image must be a file name inside the server's input folder")
+    try:
+        outcome = runner.RUNNER.set_manual_tail(request.match_info.get("chain_id", ""),
+                                                _index_of(request), image.strip())
+    except runner.StorageUnavailable as error:
+        return _json({"error": "storage_unavailable", "message": str(error)}, 503)
+    if outcome.get("reason") == "unknown_chain":
+        return _json({"error": "unknown_chain"}, 404)
+    if not outcome.get("ok"):
+        return _refused(outcome)
+    return _json(outcome["chain"])
+
+
+async def segment_tail_reextract(request):
+    """Cuts this segment's tail again from its own video, as a new version."""
+    off = _off(request)
+    if off:
+        return off
+    chain_id = request.match_info.get("chain_id", "")
+    index = _index_of(request)
+    planned = runner.RUNNER.reextract_tail(chain_id, index)
+    if planned.get("reason") == "unknown_chain":
+        return _json({"error": "unknown_chain"}, 404)
+    if not planned.get("ok"):
+        return _refused(planned)
+    result = await asyncio.to_thread(_cut_tail, chain_id, index, planned["source"])
+    if not result.get("ok"):
+        return _json({"error": result.get("reason") or "frame_error",
+                      "message": result.get("message") or "the tail frame could not be cut"}, 409)
+    try:
+        outcome = runner.RUNNER.commit_reextract(chain_id, index, planned["source"], result)
+    except runner.StorageUnavailable as error:
+        return _json({"error": "storage_unavailable", "message": str(error)}, 503)
+    return _json(outcome["chain"])
+
+
+def _cut_tail(chain_id: str, index: int, source: str) -> dict:
+    record = runner.RUNNER.get(chain_id)
+    seg = runner.RUNNER._segment(record or {}, index) or {}
+    try:
+        version_id, target = tails.reserve(chain_id, seg, "reextract")
+        result = frame.extract_tail(source, target)
+    except frame.FrameError as error:
+        return {"ok": False, "reason": getattr(error, "code", "frame_error"), "message": str(error)}
+    except OSError as error:
+        return {"ok": False, "reason": "io_error", "message": str(error)}
+    result = dict(result)
+    result["ok"] = True
+    result["versionId"] = version_id
+    return result
+
+
+async def segment_verify(request):
+    """Checks one recorded file really exists and decodes. Never re-renders anything."""
+    off = _off(request)
+    if off:
+        return off
+    body, error = await _body(request)
+    if error is not None:
+        return error
+    kind = body.get("kind") or "video"
+    if kind not in ("video", "tail"):
+        return _bad("bad_kind", "kind must be video or tail")
+    outcome = runner.RUNNER.verify_segment(request.match_info.get("chain_id", ""),
+                                           _index_of(request), kind)
+    if outcome.get("reason") == "unknown_chain":
+        return _json({"error": "unknown_chain"}, 404)
+    if not outcome.get("ok"):
+        return _refused(outcome)
+    return _json(outcome)
+
+
+async def chain_archive(request):
+    off = _off(request)
+    if off:
+        return off
+    body, error = await _body(request)
+    if error is not None:
+        return error
+    flag = body.get("archived")
+    if flag is not None and not isinstance(flag, bool):
+        return _bad("bad_archive", "archived must be true or false")
+    try:
+        outcome = runner.RUNNER.archive(request.match_info.get("chain_id", ""),
+                                        True if flag is None else flag)
+    except runner.StorageUnavailable as error:
+        return _json({"error": "storage_unavailable", "message": str(error)}, 503)
+    if outcome.get("reason") == "unknown_chain":
+        return _json({"error": "unknown_chain"}, 404)
+    if not outcome.get("ok"):
+        return _json({"error": "protected",
+                      "message": outcome.get("message") or "this chain may not be archived"}, 409)
+    return _json(outcome["chain"])
+
+
+async def history_list(request):
+    """History as a query: search, status group, template, archived."""
+    off = _off(request)
+    if off:
+        return off
+    try:
+        limit = max(1, min(200, int(request.query.get("limit") or 50)))
+        offset = max(0, int(request.query.get("offset") or 0))
+    except ValueError:
+        return _bad("bad_page", "limit and offset must be whole numbers")
+    archived = str(request.query.get("archived") or "").lower()
+    page, total = history.query(
+        runner.RUNNER.ordered(),
+        q=request.query.get("q"),
+        status=request.query.get("status"),
+        template=request.query.get("template"),
+        archived=archived if archived in ("all", "only") else "hide",
+        limit=limit,
+        offset=offset,
+    )
+    return _json({
+        "chains": [store.summary(record) for record in page],
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "more": offset + len(page) < total,
+    })
+
+
+async def chain_events(request):
+    off = _off(request)
+    if off:
+        return off
+    chain_id = request.match_info.get("chain_id", "")
+    if not runner.RUNNER.get(chain_id):
+        return _json({"error": "unknown_chain"}, 404)
+    try:
+        limit = max(1, min(1000, int(request.query.get("limit") or 200)))
+    except ValueError:
+        return _bad("bad_limit", "limit must be a whole number")
+    return _json({"chainId": chain_id, "events": runner.RUNNER.events_of(chain_id, limit)})
+
+
+async def event_stream(request):
+    off = _off(request)
+    if off:
+        return off
+    return await stream.handle(request)
+
+
+async def chain_diagnostics(request):
+    """A ZIP with everything needed to explain this chain, with paths taken out."""
+    off = _off(request)
+    if off:
+        return off
+    record = runner.RUNNER.get(request.match_info.get("chain_id", ""))
+    if not record:
+        return _json({"error": "unknown_chain"}, 404)
+    include_prompts = str(request.query.get("prompts") or "") in ("1", "true", "yes")
+    include_graph = str(request.query.get("graphs") or "") in ("1", "true", "yes")
+    try:
+        payload = diagnostics.build(record, include_prompts=include_prompts,
+                                    include_graph=include_graph)
+    except Exception as error:  # noqa: BLE001 - a diagnostic must not 500 silently
+        LOGGER.exception("diagnostics failed for %s", record.get("chainId"))
+        return _json({"error": "diagnostics_failed", "message": str(error)}, 500)
+    return web.Response(body=payload, content_type="application/zip", headers={
+        "Content-Disposition": 'attachment; filename="h3relay-%s.zip"' % record.get("chainId"),
+    })
+
+
+async def chain_cleanup(request):
+    """Deletes several finished chains at once — and refuses every protected one."""
+    off = _off(request)
+    if off:
+        return off
+    body, error = await _body(request)
+    if error is not None:
+        return error
+    ids = body.get("chainIds")
+    if not isinstance(ids, list) or not ids or len(ids) > 100:
+        return _bad("bad_chain_ids", "chainIds must be a list of 1-100 chain ids")
+    outputs = body.get("outputs") is True
+    removed, refused = [], []
+    for chain_id in ids:
+        if not isinstance(chain_id, str) or not store.valid_id(chain_id):
+            refused.append({"chainId": str(chain_id)[:64], "reason": "bad_id"})
+            continue
+        record = runner.RUNNER.get(chain_id)
+        if not record:
+            refused.append({"chainId": chain_id, "reason": "unknown_chain"})
+            continue
+        reason = history.protected(record)
+        if reason:
+            # The same guard the frontend applies, enforced where it cannot be skipped.
+            refused.append({"chainId": chain_id, "reason": "protected", "message": reason})
+            continue
+        outcome = runner.RUNNER.forget(chain_id, outputs)
+        if outcome.get("removed"):
+            removed.append(chain_id)
+        else:
+            refused.append({"chainId": chain_id, "reason": outcome.get("reason") or "failed"})
+    return _json({"removed": removed, "refused": refused})
+
+
+async def project_export(request):
+    off = _off(request)
+    if off:
+        return off
+    body, error = await _body(request)
+    if error is not None:
+        return error
+    chain_id = body.get("chainId")
+    record = runner.RUNNER.get(chain_id) if isinstance(chain_id, str) else None
+    if not record:
+        return _json({"error": "unknown_chain"}, 404)
+    payload = projects.export(record, include_graphs=body.get("graphs") is not False)
+    return web.Response(body=payload, content_type="application/zip", headers={
+        "Content-Disposition": 'attachment; filename="%s.h3project.zip"' % store._chain_name(record),
+    })
+
+
+async def project_import(request):
+    """Reads a package and stores it as a draft: nothing runs until the user asks."""
+    off = _off(request)
+    if off:
+        return off
+    if request.content_length and request.content_length > projects.MAX_BYTES:
+        return _json({"error": "too_large",
+                      "message": "the package is larger than %d MB" % (projects.MAX_BYTES // (1024 * 1024))}, 413)
+    raw = await request.read()
+    if not raw:
+        return _bad("empty", "the request body is empty")
+    try:
+        loaded, issues = projects.load(raw)
+    except ValueError as error:
+        return _bad("bad_package", str(error))
+    draft_id = str(uuid.uuid4())[:12]
+    record = projects.as_draft(loaded, "draft-%s" % draft_id)
+    try:
+        projects.save_draft(record)
+    except OSError as error:
+        return _json({"error": "store_failed", "message": str(error)}, 500)
+    return _json({"draft": True, "chainId": record["chainId"], "segments": record["segments"],
+                  "issues": issues, "project": store._chain_name(record)})
+
+
+async def drafts_list(request):
+    off = _off(request)
+    if off:
+        return off
+    drafts = projects.load_drafts()
+    return _json({"drafts": [{"chainId": item.get("chainId"),
+                              "project": store._chain_name(item),
+                              "segments": item.get("segments"),
+                              "templateId": item.get("templateId"),
+                              "importedFrom": item.get("importedFrom"),
+                              "parentChainId": item.get("parentChainId")}
+                             for item in drafts]})
+
+
+async def draft_delete(request):
+    off = _off(request)
+    if off:
+        return off
+    draft_id = request.match_info.get("draft_id", "")
+    if not store.valid_id(draft_id):
+        return _bad("bad_draft_id", "draft id is not usable")
+    if not projects.drop_draft(draft_id):
+        return _json({"error": "unknown_draft"}, 404)
+    return _json({"chainId": draft_id, "removed": True})
+
+
+async def chain_branch(request):
+    """Starts a new project from a finished segment's tail."""
+    off = _off(request)
+    if off:
+        return off
+    chain_id = request.match_info.get("chain_id", "")
+    record = runner.RUNNER.get(chain_id)
+    if not record:
+        return _json({"error": "unknown_chain"}, 404)
+    index = _index_of(request)
+    new_id = "branch-%s" % str(uuid.uuid4())[:12]
+    try:
+        clone = projects.branch(record, index, new_id)
+    except ValueError as error:
+        return _json({"error": "cannot_branch", "message": str(error)}, 409)
+    try:
+        projects.save_draft(clone)
+    except OSError as error:
+        return _json({"error": "store_failed", "message": str(error)}, 500)
+    return _json({"draft": True, "chainId": clone["chainId"], "segments": clone["segments"],
+                  "parentChainId": chain_id, "parentSegmentIndex": index})
+
+
+def _refused(outcome: dict):
+    reason = outcome.get("reason")
+    status = 409 if reason in ("still_running", "protected", "no_video") else 400
+    return _json({"error": reason or "refused",
+                  "message": outcome.get("message") or _REASONS.get(reason, "the request was refused")},
+                 status)
+
+
+_REASONS = {
+    "still_running": "this chain is queued or running; stop it first",
+    "bad_segment": "that segment number is not part of this chain",
+    "no_video": "this segment has no video to cut a tail from",
+    "protected": "this chain needs review and cannot be changed in bulk",
+}
+
+
+async def _body(request):
+    """(object, None) or (None, error response). Strict: an object, or nothing.
+
+    The two halves are a pair, not a maybe-object: an empty body is a valid `{}`, so a
+    caller cannot tell "no body" from "refused" by looking at the payload alone.
+    """
+    if not request.can_read_body or not request.content_length:
+        return {}, None
+    try:
+        body = await request.json()
+    except Exception:
+        return None, _bad("bad_json", "the body is not JSON")
+    if body is None:
+        return {}, None
+    if not isinstance(body, dict):
+        return None, _bad("bad_body", "the body must be a JSON object")
+    return body, None
+
+
 def register_routes() -> None:
     global REGISTERED
     if REGISTERED:
@@ -564,11 +1036,28 @@ def register_routes() -> None:
     routes.get("/h3relay/info")(info)
     routes.get("/h3relay/health")(health)
     routes.get("/h3relay/chains")(chain_list)
+    routes.get("/h3relay/history")(history_list)
+    routes.post("/h3relay/chains/cleanup")(chain_cleanup)
     routes.post("/h3relay/chain")(create_chain)
+    routes.get("/h3relay/events")(event_stream)
+    routes.post("/h3relay/project/export")(project_export)
+    routes.post("/h3relay/project/import")(project_import)
+    routes.get("/h3relay/drafts")(drafts_list)
+    routes.delete("/h3relay/drafts/{draft_id}")(draft_delete)
+    # Registered before the `{action}` catch-all: aiohttp matches in order, and a chain
+    # id named "events" or "segments" would otherwise be swallowed by it.
     routes.get("/h3relay/chain/{chain_id}")(chain_status)
     routes.delete("/h3relay/chain/{chain_id}")(chain_delete)
     routes.get("/h3relay/chain/{chain_id}/results")(chain_results)
+    routes.get("/h3relay/chain/{chain_id}/events")(chain_events)
+    routes.get("/h3relay/chain/{chain_id}/diagnostics")(chain_diagnostics)
     routes.post("/h3relay/chain/{chain_id}/claimed")(chain_claimed)
+    routes.post("/h3relay/chain/{chain_id}/archive")(chain_archive)
+    routes.post("/h3relay/chain/{chain_id}/segment/{index}/retry")(segment_retry)
+    routes.post("/h3relay/chain/{chain_id}/segment/{index}/tail")(segment_tail)
+    routes.post("/h3relay/chain/{chain_id}/segment/{index}/tail/reextract")(segment_tail_reextract)
+    routes.post("/h3relay/chain/{chain_id}/segment/{index}/verify")(segment_verify)
+    routes.post("/h3relay/chain/{chain_id}/branch/{index}")(chain_branch)
     routes.post("/h3relay/chain/{chain_id}/{action}")(chain_control)
     REGISTERED = True
     runner.RUNNER.load()

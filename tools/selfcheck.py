@@ -27,7 +27,7 @@ _module = importlib.util.module_from_spec(_spec)
 sys.modules["h3relay"] = _module
 _spec.loader.exec_module(_module)
 
-from h3relay import graph, templates  # noqa: E402
+from h3relay import graph, store, templates  # noqa: E402
 
 PARAMS = {"width": 1008, "height": 608, "seconds": 5, "steps": 8, "fps": 24}
 PROMPT = "a test prompt"
@@ -300,11 +300,30 @@ def check_routes() -> None:
     mounted = instance.routes.paths
     for method, path in mounted:
         print("  %-4s %s" % (method, path))
-    expect(len(mounted) == 9, "expected 9 routes, got %d" % len(mounted))
+    expect(len(mounted) >= 20, "expected at least 20 routes, got %d" % len(mounted))
     expect(("DELETE", "/h3relay/chain/{chain_id}") in mounted, "no route deletes a chain")
     expect(("GET", "/h3relay/health") in mounted, "no health route")
     expect(not any("panel" in path for _method, path in mounted),
            "a sidebar-only route survived; there is one surface now")
+    for path in ("/h3relay/history", "/h3relay/chains/cleanup", "/h3relay/events",
+                 "/h3relay/project/export", "/h3relay/project/import",
+                 "/h3relay/chain/{chain_id}/events",
+                 "/h3relay/chain/{chain_id}/diagnostics",
+                 "/h3relay/chain/{chain_id}/archive",
+                 "/h3relay/chain/{chain_id}/segment/{index}/retry",
+                 "/h3relay/chain/{chain_id}/segment/{index}/tail",
+                 "/h3relay/chain/{chain_id}/segment/{index}/tail/reextract",
+                 "/h3relay/chain/{chain_id}/segment/{index}/verify",
+                 "/h3relay/chain/{chain_id}/branch/{index}"):
+        expect(any(item == path for _method, item in mounted), "route %s is missing" % path)
+    # The per-segment and per-chain tools are registered before the `{action}` catch-all,
+    # or a chain named "events" would be answered by the wrong handler.
+    order = [path for _method, path in mounted]
+    catch_all = order.index("/h3relay/chain/{chain_id}/{action}")
+    for path in order:
+        if path.startswith("/h3relay/chain/{chain_id}/") and path != "/h3relay/chain/{chain_id}/{action}":
+            expect(order.index(path) < catch_all,
+                   "%s is registered after the {action} catch-all" % path)
     payload = api._info()
     expect(payload["plugin"] == "h3-relay", "info payload is wrong")
     expect(len(payload["templates"]) == 4, "info reports %d templates" % len(payload["templates"]))
@@ -478,6 +497,105 @@ def check_chain_control() -> None:
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+def check_13_features() -> None:
+    """The pieces 1.3.0 adds, checked without a server, a queue or a GPU."""
+    import io
+    import zipfile
+
+    from h3relay import (events, history, integrity, projects, scheduler, stream,
+                         tail as tails)
+
+    expect(store.SCHEMA_VERSION == 3, "schema version is %s, expected 3" % store.SCHEMA_VERSION)
+    caps = set(api_capabilities())
+    for name in ("segmentRetry", "tailReextract", "manualTail", "integrityCheck",
+                 "projectImportExport", "queuePriority", "eventStream"):
+        expect(name in caps, "capability %s is missing from /h3relay/info" % name)
+
+    # A tail is a version, never a rewrite. The naming half needs no input folder, so it
+    # is checked here; writing one needs a real ComfyUI and is left to the unit tests.
+    seg = {"index": 1, "tailVersions": []}
+    expect(tails.next_id(seg) == "v001", "the first tail version is %s" % tails.next_id(seg))
+    seg["tailVersions"].append({"id": "v001", "file": tails.relative("selfcheck", "v001")})
+    expect(tails.next_id(seg) == "v002", "a used version id was handed out again")
+    expect(tails.relative("selfcheck", "v002") == "h3_tails/selfcheck/v002.png",
+           "tail files are not kept per chain and per version")
+
+    # Integrity is three-valued, and only a measured file may be called valid.
+    result = integrity.check(None, "video")
+    expect(result["status"] == "invalid", "an unrecorded file was called %s" % result["status"])
+    expect(len(integrity.brief(result)) > 0, "no one-line description for a check result")
+    result = integrity.check(os.path.join(tempfile.gettempdir(), "h3r-not-here.mp4"), "video")
+    expect(result["status"] == "invalid", "a missing file was called %s" % result["status"])
+    expect(integrity.check(None, "video")["status"] != "valid",
+           "a file that does not exist was reported as valid")
+
+    # Protected records cannot be swept away by bulk actions.
+    expect(history.protected({"needsReview": True}) is not None,
+           "a record awaiting review was not protected")
+    expect(history.protected({"state": "running"}) is not None,
+           "a running record was not protected")
+    expect(history.protected({"state": "done"}) is None, "a finished record was protected")
+
+    # Priority is bounded and never preempts.
+    record = {"state": "queued", "priority": 0, "createdAt": 1}
+    scheduler.set_priority(record, scheduler.MAX_PRIORITY)
+    expect(record["priority"] == scheduler.MAX_PRIORITY, "priority was not applied")
+    try:
+        scheduler.set_priority(record, scheduler.MAX_PRIORITY + 1)
+        expect(False, "an out-of-range priority was accepted")
+    except ValueError:
+        pass
+
+    # A project package is a ZIP with the plan inside, and nothing else.
+    package = store.new_record("selfcheck", "itv_h3_mobile_r2v", "x",
+                               [{"prompt": "p", "params": {}, "references": [],
+                                 "seed": 1, "startImage": None, "graph": None}],
+                               {"prefix": "pp", "auto": True}, {})
+    payload = projects.export(package, include_graphs=False)
+    with zipfile.ZipFile(io.BytesIO(payload)) as bundle:
+        expect("project.json" in bundle.namelist(), "the project package has no project.json")
+
+    # Diagnostics carry a hash per file, so a report can be proven complete.
+    from h3relay import diagnostics
+    bundle_bytes = diagnostics.build(package, include_prompts=False, include_graph=False)
+    with zipfile.ZipFile(io.BytesIO(bundle_bytes)) as bundle:
+        names = set(bundle.namelist())
+        manifest = json.loads(bundle.read("manifest.json"))
+    expect({"chain.json", "events.jsonl", "environment.json", "results.json",
+            "manifest.json"} <= names, "diagnostics bundle is missing files")
+    expect(all(len(row["sha256"]) == 64 for row in manifest["files"]),
+           "diagnostics manifest has an entry without a SHA256")
+
+    # Events are numbered so a stream can resume where it stopped.
+    scratch = os.path.join(tempfile.mkdtemp(prefix="h3r-self-"), "events")
+    original = events.folder
+    try:
+        events.folder = lambda: _mkdir(scratch)
+        written = events.log("selfcheck", "selfcheck", ok=True)
+        rows = events.read("selfcheck")
+        expect(bool(written) and int(written.get("seq") or 0) > 0,
+               "an event was written without a sequence number")
+        expect(rows and rows[-1]["event"] == "selfcheck",
+               "a written event could not be read back")
+    finally:
+        events.folder = original
+        shutil.rmtree(os.path.dirname(scratch), ignore_errors=True)
+
+    expect(hasattr(stream, "publish") and hasattr(stream, "last_seq"),
+           "the event stream has no publish/last_seq pair")
+
+
+def _mkdir(path: str) -> str:
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def api_capabilities():
+    from h3relay import api
+
+    return list(api.CAPABILITIES)
+
+
 def main() -> int:
     print("templates")
     for template_id in templates.BINDINGS:
@@ -501,6 +619,9 @@ def main() -> int:
 
     print("routes")
     check_routes()
+
+    print("1.3.0 features")
+    check_13_features()
     if FAILURES:
         print("\nFAILED (%d)" % len(FAILURES))
         for item in FAILURES:

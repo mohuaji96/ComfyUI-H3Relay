@@ -11,7 +11,9 @@
 
 关掉手机、没有后台、没有前台服务，都不会影响这条链。
 
-当前版本 **1.2.1**，配合 ComfyChair H3 **0.9.8.8382.630-h3（versionCode 397）及以上**。
+当前版本 **1.3.0**，配合 ComfyChair H3 **0.9.8.8382.630-h3（versionCode 397）及以上**。
+App 端不必跟着升级：1.3.0 只在 `/h3relay/info` 里多加了一份 `capabilities` 清单，旧客户端照旧按版本号判断也能用；
+想知道某项能力在不在，读那个清单，不要猜版本号。
 
 ## 它做什么
 
@@ -129,7 +131,27 @@ ComfyUI 本身照常可用。
 | GET | `/h3relay/chain/{id}/results` | 这条链产出了哪些文件 |
 | POST | `/h3relay/chain/{id}/claimed` | 标记已取回手机（不删服务器上的文件） |
 | DELETE | `/h3relay/chain/{id}` | 删这一条记录；`?outputs=1` 连它自己的视频一起删。跑着或排队的链返回 409 |
-| POST | `/h3relay/chain/{id}/{action}` | 只认 `pause` / `resume` / `stop`，别的一律 400；`{"cancelCurrent": true}` 立刻请求中断 |
+| POST | `/h3relay/chain/{id}/{action}` | 只认 `pause` / `resume` / `stop` / `priority`，别的一律 400；`{"cancelCurrent": true}` 立刻请求中断 |
+
+1.3.0 新增的接口（都在 `capabilities` 里有对应名字）：
+
+| 方法 | 路径 | 做什么 |
+| --- | --- | --- |
+| GET | `/h3relay/history` | 历史查询：`?q=&status=&template=&archived=&limit=&offset=`；`status` 取 `active` / `waiting` / `finished` / `failed`，`archived` 取 `hide`（默认）/ `only` / `all` |
+| POST | `/h3relay/chains/cleanup` | 批量清记录，`{"chainIds": [...], "outputs": false}`；需人工确认的记录一律拒绝并单独列出 |
+| POST | `/h3relay/chain/{id}/segment/{i}/retry` | 从第 i 段重跑，之后各段跟着重置；已生成的视频和尾帧都不删 |
+| POST | `/h3relay/chain/{id}/segment/{i}/tail` | 用输入目录里的一张图当第 i 段的最后一帧，`{"image": "x.png"}` |
+| POST | `/h3relay/chain/{id}/segment/{i}/tail/reextract` | 从第 i 段自己的视频重剪一次尾帧，旧版本保留 |
+| POST | `/h3relay/chain/{id}/segment/{i}/verify` | 校验这一段（或它的尾帧）还在不在、能不能读；`{"kind": "video"\|"tail"}` |
+| GET | `/h3relay/chain/{id}/events` | 这条链的结构化事件（谁在什么时候提交、重提、更换尾帧、校验） |
+| GET | `/h3relay/events` | 服务端事件流（SSE），带心跳 |
+| GET | `/h3relay/chain/{id}/diagnostics` | 一份 ZIP：链状态、事件、环境、结果清单，逐文件带 SHA256，路径已脱敏 |
+| POST | `/h3relay/chain/{id}/archive` | 归档/取消归档，`{"archived": true}`；只改记录，不动任何文件 |
+| POST | `/h3relay/chain/{id}/branch/{i}` | 从第 i 段已完成的尾帧起一条新项目（存为草稿，不自动跑） |
+| POST | `/h3relay/project/export` | 把一条链导成可搬走的项目包（ZIP） |
+| POST | `/h3relay/project/import` | 读入项目包，存成草稿；解压前先查路径、链接与体积 |
+| GET | `/h3relay/drafts` | 列草稿 |
+| DELETE | `/h3relay/drafts/{id}` | 把草稿移到 `drafts/.dropped/`，不删字节 |
 
 交一条链的内容长这样，每一段带自己的提示词、尺寸、步数、种子和参考图：
 
@@ -158,6 +180,14 @@ ComfyUI 本身照常可用。
 - 读不出来的记录不删也不改，列在 `/h3relay/info` 的 `unreadable` 里，侧栏也能看到
 - 旧的「重复提交」哈希只算了每段的计划，现在连模板、项目名、策略一起算；旧记录第一次被重提时按新口径重算，不会因为升级就把老 id 判成冲突
 - 1.2.0 只按 `output` 找产物，`temp` 类型的分段会被读成 0 字节；现在按类型找，找不到就明确写「大小未知」，不写 0
+
+## 从 1.2.1 升到 1.3.0
+
+- 记录格式从 `schemaVersion 2` 升到 `3`，多出每段的尝试记录、尾帧版本、耗时、校验结果，以及整条链的归档、优先级、来源
+- **第一次写盘前先备份**：老记录第一次被改写时，原文件复制到 `chains/.backup/`，并且回读校验；备份不成功就不改写，宁可这条链停一次也不让原文件消失
+- **1.2.1 读不了 3 的记录**（会报 `schema` 并存着不动）。要退回去，用 `chains/.backup/` 里那份，或者把记录里的 `schemaVersion` 改成 `2`
+- 尾帧换了位置：以前是一个固定文件名 `h3_tail_<链>_NN.png`，现在每条链一部版本账 `input/h3_tails/<链>/v001.png`、`v002.png`……**旧文件不覆盖、不迁移**，老链照旧读老路径
+- 同一个 `chainId` 带不同计划再来，现在真的回 409。1.2.1 会把新计划的摘要抄进旧记录，抄完两边永远相等——这是个会吞掉冲突的 bug，已经修了；被抄过的记录不会自己恢复，如果怀疑某条链曾这样过，比对 `planHash` 与记录内容
 
 ## 尾帧规则
 

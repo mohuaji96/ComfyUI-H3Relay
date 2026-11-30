@@ -31,6 +31,16 @@ IMAGE_LOADERS = ("LoadImage", "LoadImageOutput")
 # Savers the engine can actually read a video back from: `runner.VIDEO_SUFFIXES`
 # decides which file it picks, and a still image is not one of them.
 VIDEO_OUTPUTS = ("VHS_VideoCombine", "SaveVideo", "SaveWebM")
+IMAGE_OUTPUTS = ("SaveImage", "VHS_SaveImageS3", "SaveImageS3")
+
+# Nodes that turn pictures into the H3 conditioning. A tail frame that does not reach
+# one of these is a picture loaded for nobody: the segment runs, and starts from
+# whatever the graph already had.
+CONDITION_NODES = ("MiniMaxH3ReferenceToVideo", "MiniMaxH3ImageToVideo",
+                   "MiniMaxH3AddGuide")
+
+# Inputs on those nodes that carry pictures.
+CONDITION_INPUT_PREFIXES = ("ref_images.", "image", "start_image", "end_image", "images")
 
 # The most reference pictures any H3 core takes; used only when a template is missing
 # its own binding entry.
@@ -42,13 +52,22 @@ class PlanError(ValueError):
 
 
 def output_nodes(body: dict) -> list[dict]:
-    """Nodes that write a file, picked by the one input every saver has."""
+    """Nodes that write a file.
+
+    Recognised by class first — `filename_prefix` alone is not proof of what a node
+    does, and a custom node may carry one without saving anything this engine can read.
+    The prefix stays as a fallback so an unknown but obvious saver is not ignored.
+    """
     found = []
+    known = VIDEO_OUTPUTS + IMAGE_OUTPUTS
     for node in body.values():
         if not isinstance(node, dict):
             continue
         inputs = node.get("inputs")
-        if isinstance(inputs, dict) and "filename_prefix" in inputs:
+        if not isinstance(inputs, dict):
+            continue
+        kind = str(node.get("class_type") or "").split("//")[0]
+        if kind in known or "filename_prefix" in inputs:
             found.append(node)
     return found
 
@@ -74,6 +93,52 @@ def _image_slots(body: dict) -> list[tuple[str, str, dict]]:
     return found
 
 
+def edges(body: dict) -> list[tuple[str, str, str]]:
+    """(source node, input name on the target, target node) for every link."""
+    out = []
+    for target_id, node in body.items():
+        inputs = node.get("inputs") if isinstance(node, dict) else None
+        if not isinstance(inputs, dict):
+            continue
+        for key, value in inputs.items():
+            if (isinstance(value, list) and len(value) == 2
+                    and isinstance(value[0], (str, int)) and not isinstance(value[0], bool)):
+                out.append((str(value[0]), str(key), str(target_id)))
+    return out
+
+
+def downstream(body: dict, start: str) -> list[tuple[str, str, str]]:
+    """Every link reachable from `start`, breadth first. Cycles are visited once."""
+    links = edges(body)
+    seen = {str(start)}
+    frontier = [str(start)]
+    found = []
+    while frontier:
+        node_id = frontier.pop(0)
+        for source, key, target in links:
+            if source != node_id:
+                continue
+            found.append((source, key, target))
+            if target not in seen:
+                seen.add(target)
+                frontier.append(target)
+    return found
+
+
+def _reaches_condition(body: dict, node_id: str) -> bool:
+    """True when this picture loader feeds a node that conditions the H3 model."""
+    for _source, key, target in downstream(body, node_id):
+        node = body.get(target)
+        if not isinstance(node, dict):
+            continue
+        kind = str(node.get("class_type") or "").split("//")[0]
+        if kind not in CONDITION_NODES:
+            continue
+        if any(key.startswith(prefix) for prefix in CONDITION_INPUT_PREFIXES):
+            return True
+    return False
+
+
 def apply_prefix(body: dict, prefix: str) -> dict:
     """Puts the chain's own prefix on every saver, the way the template path does.
 
@@ -85,6 +150,24 @@ def apply_prefix(body: dict, prefix: str) -> dict:
     for node in output_nodes(graph):
         node["inputs"]["filename_prefix"] = prefix
     return graph
+
+
+def _core_nodes(body: dict) -> list[str]:
+    return [
+        str(node_id) for node_id, node in body.items()
+        if isinstance(node, dict) and str(node.get("class_type") or "").split("//")[0] in CONDITION_NODES
+    ]
+
+
+def _reaches_video(body: dict, start: str) -> bool:
+    """True when a video saver sits downstream of this node."""
+    for _source, _key, target in downstream(body, start):
+        node = body.get(target)
+        if not isinstance(node, dict):
+            continue
+        if str(node.get("class_type") or "").split("//")[0] in VIDEO_OUTPUTS:
+            return True
+    return False
 
 
 def precheck(body: dict, index: int) -> list[str]:
@@ -101,7 +184,8 @@ def precheck(body: dict, index: int) -> list[str]:
             problems.append("node %s is not an object" % node_id)
             continue
         if not isinstance(node.get("class_type"), str) or not node.get("class_type"):
-            problems.append("node %s has no class_type" % node_id)
+            problems.append("node %s has no class_type (the workflow may be truncated, or "
+                            "a custom node is missing)" % node_id)
         if not isinstance(node.get("inputs"), dict):
             problems.append("node %s has no inputs" % node_id)
         if len(problems) >= 3:
@@ -109,11 +193,19 @@ def precheck(body: dict, index: int) -> list[str]:
     if not output_nodes(body):
         problems.append("no node writes a file, so the segment would produce nothing")
         return problems
-    if not _video_outputs(body):
+    videos = _video_outputs(body)
+    if not videos:
         savers = ", ".join(sorted({str(node.get("class_type")) for node in output_nodes(body)}))
         problems.append("no video output: this chain needs one of %s, and the graph only has %s"
                         % (" / ".join(VIDEO_OUTPUTS), savers or "nothing"))
         return problems
+    if len(videos) > 1:
+        # Two savers both get the chain's prefix, so the chain would have two videos for
+        # one segment and no rule for which one continues it. Refused here: picking one
+        # silently is how a later segment starts from the wrong frame.
+        names = ", ".join(sorted({str(node.get("class_type")) for node in videos}))
+        problems.append("the graph writes %d videos (%s); a segment must produce exactly one"
+                        % (len(videos), names))
 
     marks = [
         (node_id, key)
@@ -138,6 +230,33 @@ def precheck(body: dict, index: int) -> list[str]:
     if index > 1 and not marks:
         problems.append("segment %d has no %s slot in an image loader for the previous "
                         "tail frame" % (index, TAIL_PLACEHOLDER))
+    for node_id, key in marks:
+        # A placeholder in a loader that feeds nothing the model reads would be filled in
+        # and then ignored: the segment would run from whatever that socket already had.
+        if not _reaches_condition(body, node_id):
+            problems.append("%s.%s carries %s but does not feed %s, so the previous frame "
+                            "would be ignored" % (node_id, key, TAIL_PLACEHOLDER,
+                                                  " / ".join(CONDITION_NODES)))
+
+    # Connectivity, without hard-coding a model class: a saver with nothing upstream
+    # waits for a video that no node was ever going to produce. When the graph does name
+    # an H3 node, that node must also reach the saver — otherwise the model runs and its
+    # result goes nowhere.
+    links = edges(body)
+    if links:
+        incoming = {(target, key) for _source, key, target in links}
+        for node_id, node in body.items():
+            if node not in videos:
+                continue
+            inputs = node.get("inputs") or {}
+            if not any((str(node_id), str(key)) in incoming for key in inputs):
+                problems.append("the video saver has nothing connected to it, so it would "
+                                "write nothing")
+                break
+    cores = _core_nodes(body)
+    if cores and not any(_reaches_video(body, core) for core in cores):
+        problems.append("the H3 model node does not reach the video saver, so the graph "
+                        "would save nothing it generates")
 
     for node_id, key, node in _image_slots(body):
         value = node["inputs"].get(key)

@@ -25,7 +25,9 @@ import shutil
 import time
 import uuid
 
-from . import config, frame, graph, store, templates
+from . import (config, events, frame, graph, history, integrity, scheduler, store,
+               stream, templates)
+from . import tail as tails
 
 POLL_SECONDS = 2.0
 LOST_GRACE_SECONDS = 20.0
@@ -39,6 +41,11 @@ UNREADABLE_GRACE_SECONDS = 90.0
 # Resubmitting the same segment twice is a sign that something is wrong with this
 # server, not with the segment: stop and say so instead of burning the card.
 MAX_RESUBMITS = 2
+# How many times one segment may be handed to the queue again because a restart wiped
+# ComfyUI's in-memory history. One is enough: the prompt was acknowledged, so its
+# disappearance can only be that restart, and a second attempt means it vanished again
+# for a reason nobody has explained yet.
+MAX_RESTART_RESUBMITS = 1
 # A segment needs room for a video plus the tail it will cut out of it.
 MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024
 
@@ -138,6 +145,13 @@ def _live(prompt_id: str) -> str:
     return ABSENT
 
 
+def _size_of(path: str) -> int | None:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return None
+
+
 def _free_bytes() -> int:
     try:
         return shutil.disk_usage(config.output_dir()).free
@@ -223,12 +237,25 @@ class Runner:
         self._task: asyncio.Task | None = None
         self._loaded = False
         self._resumed = False
+        self._loadError: str | None = None
+        # One submit at a time, across every route that can start work. Two concurrent
+        # submissions would put two graphs on the card, and the chain's "one segment at
+        # a time" rule would be a comment instead of a fact.
+        self._submit_lock: asyncio.Lock | None = None
 
     # -- bookkeeping -------------------------------------------------------
     def load(self) -> None:
         if self._loaded:
             return
-        for chain_id, record, problem in store.scan():
+        rows, error = store.scan_safe()
+        if error:
+            # An unreadable folder is not an empty history. Keep whatever is already in
+            # memory and say so on every surface that reports health.
+            import logging
+
+            logging.getLogger("h3relay").error("chain records cannot be listed: %s", error)
+            self._loadError = error
+        for chain_id, record, problem in rows:
             if record:
                 self.records[chain_id] = record
             elif problem:
@@ -238,22 +265,25 @@ class Runner:
                     "chain %s skipped while loading: %s (the file is kept)", chain_id, problem)
         self._loaded = True
 
+    def load_error(self) -> str | None:
+        self.load()
+        return self._loadError
+
     def resume_all(self) -> None:
         """Picks up the chains that were unfinished when this process last stopped.
 
         Nothing was running on the GPU while the process was down, so a chain recorded
-        as running goes back to queued and the segment that was in flight keeps its
-        prompt id: the loop then waits on the real prompt if it is still in ComfyUI's
-        queue, and resubmits it otherwise. Without this the chain stayed "running"
-        forever with nobody driving it.
+        as running goes back to queued. What happens to the segment that was in flight
+        is decided later, in [Runner._resolve_restart], and only once the queue can be
+        read: at this point nothing is known about whether its prompt survived.
 
-        A segment that was caught mid-submit is not resubmitted blindly: the id it was
-        given stays, and the segment is flagged for reconciliation — [Runner._wait]
-        decides from the queue whether that id ever landed.
+        The write is required. A recovery that cannot be recorded leaves the chain in
+        protection mode instead of starting a loop that drives a record nobody can read.
         """
         import logging
 
         self.load()
+        log = logging.getLogger("h3relay")
         recovered = []
         for record in self.records.values():
             if record.get("state") not in (store.RUNNING, store.QUEUED):
@@ -261,15 +291,23 @@ class Runner:
             record["state"] = store.QUEUED
             for seg in record.get("segs") or []:
                 if seg.get("state") == SEG_SUBMITTING:
+                    # No receipt: the queue may or may not have it. The id is kept and
+                    # the row says so; nothing is resubmitted on a guess.
                     seg["state"] = SEG_QUEUED
                     seg["needsReconcile"] = True
                 elif seg.get("state") in (SEG_RUNNING, SEG_QUEUED, SEG_EXTRACTING):
                     seg["state"] = SEG_QUEUED
-            self._save(record)
+            record["restartCheck"] = True
+            try:
+                self.require(record)
+            except StorageUnavailable as error:
+                self._protect(record, "an unfinished chain could not be recorded as resumed, "
+                                      "so nothing was started (%s)" % error)
+                continue
             recovered.append(record["chainId"])
         if recovered:
-            logging.getLogger("h3relay").info("resuming %d chain(s): %s",
-                                              len(recovered), ", ".join(recovered))
+            log.info("resuming %d chain(s): %s", len(recovered), ", ".join(recovered))
+            events.log("_plugin", "resume", chains=recovered)
             self.ensure_started()
 
     def resume_once(self) -> None:
@@ -294,8 +332,18 @@ class Runner:
         return self.records.get(chain_id)
 
     def ordered(self) -> list[dict]:
+        """Every chain, oldest first — the order the sidebar has always shown."""
         self.load()
         return sorted(self.records.values(), key=lambda item: item.get("createdAt") or 0)
+
+    def launch_order(self) -> list[dict]:
+        """Every chain in the order the loop should consider them.
+
+        Priority first, then when it was queued. A chain that is already running or
+        paused keeps its place by state in [_step]; this only decides who goes next.
+        """
+        self.load()
+        return scheduler.order(self.records.values())
 
     def add(self, record: dict) -> dict:
         """Stores the chain, on disk first and in memory only once the write landed.
@@ -307,6 +355,9 @@ class Runner:
         self.load()
         store.save(record)
         self.records[record["chainId"]] = record
+        events.log(record["chainId"], "chain_accepted", template=record.get("templateId"),
+                   segments=record.get("segments"))
+        stream.publish("accepted", chainId=record["chainId"], segments=record.get("segments"))
         return record
 
     def _save(self, record: dict) -> dict:
@@ -357,6 +408,22 @@ class Runner:
         self._save(record)
 
     # -- control -----------------------------------------------------------
+    def _commit(self, record: dict, what: str) -> dict:
+        """Writes control intent, and stops the chain when it cannot be written.
+
+        A pause or a stop the record does not carry is a request the next restart will
+        not honour — the chain would come back and keep generating while the phone shows
+        it as stopped. That is worth stopping for.
+        """
+        try:
+            saved = self.require(record)
+        except StorageUnavailable as error:
+            self._protect(record, "the %s could not be recorded (%s)" % (what, error))
+            return record
+        stream.publish("chain", chainId=record.get("chainId"), state=record.get("state"),
+                       segment=record.get("currentSegment"))
+        return saved
+
     def pause(self, chain_id: str) -> dict | None:
         record = self.get(chain_id)
         if not record or record["state"] in store.TERMINAL:
@@ -368,10 +435,11 @@ class Runner:
             # segment's video is in. Reporting "paused" now would claim the card is
             # idle while it is still working.
             record["pauseRequested"] = True
-            return self._save(record)
+            return self._commit(record, "pause request")
         record["state"] = store.PAUSED
         record["pauseRequested"] = False
-        return self._save(record)
+        events.log(chain_id, "paused", segment=record.get("currentSegment"))
+        return self._commit(record, "pause")
 
     def resume(self, chain_id: str) -> dict | None:
         record = self.get(chain_id)
@@ -426,24 +494,30 @@ class Runner:
             return self._settle_stop(record)
         if not cancel_current:
             record["stopRequested"] = True
-            return self._save(record)
+            return self._commit(record, "stop request")
         record["stopRequested"] = False
         record["cancelRequested"] = True
+        record["cancelState"] = "pending"
         outcome = self._cancel(prompt_id)
+        record["cancelOutcome"] = outcome
         if outcome["confirmed"]:
             record["cancelRequested"] = False
-            record["cancelOutcome"] = outcome
+            record["cancelState"] = None
             return self._settle_stop(record)
         # Not confirmed: the segment may still be loading or the queue may be
         # unreadable. The loop settles it as soon as the queue says the prompt is gone.
-        record["cancelOutcome"] = outcome
-        return self._save(record)
+        events.log(chain_id, "cancel_requested", promptId=prompt_id, outcome=outcome)
+        return self._commit(record, "stop request")
 
     def _current_prompt(self, record: dict) -> str | None:
+        seg = self._current_segment(record)
+        return seg.get("promptId") if seg is not None else None
+
+    def _current_segment(self, record: dict) -> dict | None:
         index = record.get("currentSegment") or 1
         for seg in record.get("segs") or []:
             if seg.get("index") == index:
-                return seg.get("promptId")
+                return seg
         return None
 
     def _cancel(self, prompt_id: str) -> dict:
@@ -491,7 +565,8 @@ class Runner:
         if self.active:
             return
         candidate = next(
-            (item for item in self.ordered() if item["state"] in (store.QUEUED, store.RUNNING)),
+            (item for item in self.launch_order()
+             if item["state"] in (store.QUEUED, store.RUNNING) and not item.get("archived")),
             None,
         )
         if candidate is None:
@@ -499,6 +574,7 @@ class Runner:
         self.active = candidate["chainId"]
         candidate["state"] = store.RUNNING
         self._save(candidate)
+        events.log(candidate["chainId"], "chain_start", segment=candidate.get("currentSegment"))
         try:
             await self._run(candidate)
         finally:
@@ -516,9 +592,27 @@ class Runner:
             if record["chainId"] == self.active:
                 continue  # the running loop settles it in _wait
             prompt_id = self._current_prompt(record)
+            # History first, for the same reason `_wait` does: a prompt that finished
+            # between the request and this tick is not a cancelled segment.
+            state, entry = _history(prompt_id)
+            if state == FOUND:
+                record["cancelRequested"] = False
+                record["cancelState"] = None
+                seg = self._current_segment(record)
+                if seg is not None:
+                    if _status(entry) == "success":
+                        # The video is there; nothing more will be submitted, so the chain
+                        # ends as stopped but keeps what it produced.
+                        self._settle_stop(record, "stopped by the phone")
+                    else:
+                        self._fail(record, seg, self._error_text(seg))
+                else:
+                    self._settle_stop(record, "stopped by the phone")
+                continue
             live = _live(prompt_id)
             if live == ABSENT:
                 record["cancelRequested"] = False
+                record["cancelState"] = None
                 self._settle_stop(record)
             elif live == PRESENT:
                 self._cancel(prompt_id)
@@ -549,6 +643,43 @@ class Runner:
             if not self._has_room(record, seg):
                 return
 
+            if record.get("restartCheck"):
+                # The first judgement this process makes about a segment it inherited.
+                # It happens here, once, and never again: `restartCheck` is cleared
+                # below whatever the answer is.
+                verdict = self._resolve_restart(record, seg)
+                record["restartCheck"] = False
+                if verdict == "unknown":
+                    self._review(record, seg,
+                                 "this segment's prompt was acknowledged before the restart "
+                                 "but is no longer in the queue or the history; its outcome "
+                                 "cannot be established, so it was not resubmitted")
+                    return
+                if verdict == "resubmit":
+                    seg["restartResubmits"] = int(seg.get("restartResubmits") or 0) + 1
+                    seg.setdefault("attempts", []).append({
+                        "kind": "restart_resubmit",
+                        "promptId": seg.get("promptId"),
+                        "at": int(time.time() * 1000),
+                    })
+                    events.log(record["chainId"], "restart_resubmit", segment=seg.get("index"),
+                               promptId=seg.get("promptId"))
+                    seg["promptId"] = None
+                    seg["state"] = SEG_PENDING
+                    seg["note"] = "submitted again because a restart cleared the queue"
+                    try:
+                        self.require(record)
+                    except StorageUnavailable as error:
+                        self._protect(record, "the restart resubmit could not be recorded (%s)"
+                                      % error)
+                        return
+                    continue
+                if verdict == "wait":
+                    seg["state"] = SEG_RUNNING
+                    self._save(record)
+                else:
+                    self._save(record)
+
             try:
                 if not seg.get("promptId"):
                     prompt = self._graph_for(record, index)
@@ -561,13 +692,14 @@ class Runner:
                     seg["promptId"] = prompt_id
                     seg["state"] = SEG_SUBMITTING
                     seg["needsReconcile"] = False
+                    seg["receipted"] = False
                     try:
                         self.require(record)
                     except StorageUnavailable as error:
                         self._protect(record, "the segment could not be recorded before "
                                               "submission, so nothing was sent (%s)" % error)
                         return
-                    handed = await submit(prompt, prompt_id)
+                    handed = await self._submit_once(prompt, prompt_id)
                     if not self._adopt(record, seg, handed):
                         return
                 elif seg.get("state") != SEG_RUNNING:
@@ -597,7 +729,18 @@ class Runner:
                 return  # stopped while waiting
             if outcome == "cancelled":
                 record["cancelRequested"] = False
+                record["cancelState"] = None
                 self._settle_stop(record, "stopped by the phone")
+                return
+            if outcome == "cancel_unconfirmed":
+                # The interrupt was asked for and never confirmed. Nothing is relabelled
+                # "stopped": the chain says the outcome is unknown so the phone can show
+                # a prompt that may still be on the card.
+                record["cancelRequested"] = False
+                record["cancelState"] = "unknown"
+                self._review(record, seg,
+                             "the stop could not be confirmed: the queue did not report this "
+                             "prompt gone, so the segment may still be running")
                 return
             if outcome == "lost":
                 # The graph never appeared and is not running: resubmitting this
@@ -662,6 +805,44 @@ class Runner:
                 return
             self._save(record)
 
+    async def _submit_once(self, prompt: dict, prompt_id: str) -> str:
+        """Hands one graph to the queue with nothing else submitting at the same time."""
+        if self._submit_lock is None:
+            self._submit_lock = asyncio.Lock()
+        async with self._submit_lock:
+            return await submit(prompt, prompt_id)
+
+    def _resolve_restart(self, record: dict, seg: dict) -> str:
+        """"submit" / "wait" / "resubmit" / "unknown" for an inherited prompt id.
+
+        ComfyUI keeps its history in memory, so after a restart an acknowledged prompt
+        looks exactly like one that never existed. The two are told apart by what the
+        record already knew: a segment that was acknowledged — `receipted`, or a state
+        only reachable after the queue took it — may be submitted once more, because the
+        disappearance has one explanation; a segment that was still mid-submit has none,
+        and guessing would either duplicate a running job or lose a generated segment.
+        """
+        prompt_id = seg.get("promptId")
+        if not prompt_id:
+            return "submit"
+        state, entry = _history(prompt_id)
+        if state == FOUND:
+            return "wait"
+        live = _live(prompt_id)
+        if live == PRESENT or live == UNKNOWN or state == UNKNOWN:
+            # It may still be there. `_wait` keeps watching, and its own grace rules
+            # decide when an unreadable queue stops being an answer.
+            return "wait"
+        receipted = seg.get("receipted")
+        if receipted is None:
+            receipted = seg.get("state") in (SEG_RUNNING, SEG_EXTRACTING) or (
+                seg.get("state") == SEG_QUEUED and not seg.get("needsReconcile"))
+        if not receipted:
+            return "unknown"
+        if int(seg.get("restartResubmits") or 0) >= MAX_RESTART_RESUBMITS:
+            return "unknown"
+        return "resubmit"
+
     def _adopt(self, record: dict, seg: dict, prompt_id: str) -> bool:
         """Takes ownership of a freshly queued prompt. False when the chain gave up first.
 
@@ -670,13 +851,24 @@ class Runner:
         a segment "running" nobody had asked for.
         """
         seg["promptId"] = prompt_id
+        # ComfyUI has now taken the graph: from here on its disappearance can only mean
+        # the queue was cleared, which is what makes a restart resubmit defensible.
+        seg["receipted"] = True
         if record["state"] in (store.STOPPED, store.FAILED) or seg.get("state") == SEG_STOPPED:
-            self._cancel(prompt_id)
-            seg["state"] = SEG_STOPPED
+            outcome = self._cancel(prompt_id)
+            events.log(record["chainId"], "cancel_after_submit", segment=seg.get("index"),
+                       outcome=outcome)
+            seg["state"] = SEG_STOPPED if outcome.get("confirmed") else SEG_UNKNOWN
+            seg["note"] = None if outcome.get("confirmed") else (
+                "the stop was asked for while this segment was being queued; the prompt "
+                "could not be confirmed gone")
+            if not outcome.get("confirmed"):
+                record["needsReview"] = True
             self._save(record)
             return False
         seg["state"] = SEG_RUNNING
         seg["startedAt"] = int(time.time() * 1000)
+        seg.setdefault("timings", {})["submittedAt"] = seg["startedAt"]
         seg["lostCount"] = 0
         seg["needsReconcile"] = False
         try:
@@ -684,10 +876,15 @@ class Runner:
         except StorageUnavailable as error:
             # The prompt is on the card and the record is not. Stop driving it, keep the
             # id in memory for reconciliation, and say so.
-            self._cancel(prompt_id)
+            outcome = self._cancel(prompt_id)
             self._protect(record, "the segment was queued but its state could not be saved "
-                                  "(%s); the prompt was cancelled" % error)
+                                  "(%s); the prompt was %s" % (
+                                      error,
+                                      "cancelled" if outcome.get("confirmed")
+                                      else "asked to cancel, not confirmed"))
             return False
+        events.log(record["chainId"], "segment_submitted", segment=seg.get("index"),
+                   promptId=prompt_id)
         return True
 
     def _has_room(self, record: dict, seg: dict) -> bool:
@@ -709,13 +906,17 @@ class Runner:
         record["stopRequested"] = False
         record["cancelRequested"] = False
         record["pauseRequested"] = False
+        record["cancelState"] = None
+        record["restartCheck"] = False
         record["state"] = store.STOPPED
         record["error"] = reason
         for seg in record.get("segs") or []:
             if seg.get("state") in (SEG_PENDING, SEG_SUBMITTING, SEG_QUEUED, SEG_RUNNING,
                                     SEG_EXTRACTING):
                 seg["state"] = SEG_STOPPED
-        return self._save(record)
+        events.log(record.get("chainId"), "chain_stopped",
+                   segment=record.get("currentSegment"), reason=reason)
+        return self._commit(record, "stop")
 
     def _graph_for(self, record: dict, index: int) -> dict:
         plan = record.get("plan") or []
@@ -763,23 +964,34 @@ class Runner:
             if record["state"] == store.STOPPED:
                 return None
             if record.get("cancelRequested"):
+                # History first. A stop asked for a second too late used to relabel a
+                # segment that had already produced its video as "stopped", and the file
+                # was orphaned: the chain said nothing happened while the disk disagreed.
+                state, entry = _history(prompt_id)
+                if state == FOUND:
+                    record["cancelRequested"] = False
+                    record["cancelState"] = None
+                    return "success" if _status(entry) == "success" else "error"
                 live = _live(prompt_id)
                 if live == ABSENT:
                     return "cancelled"
-                if live == UNKNOWN:
+                if live == UNKNOWN or state == UNKNOWN:
                     # Ask again; the queue may be restarting. Only give up after the
                     # same grace any other unreadable window gets.
                     unreadable_since = unreadable_since or time.monotonic()
                     if time.monotonic() - unreadable_since > UNREADABLE_GRACE_SECONDS:
-                        return "cancelled"
+                        record["cancelOutcome"] = {"promptId": prompt_id, "confirmed": False,
+                                                   "unknown": True}
+                        return "cancel_unconfirmed"
                 else:
                     unreadable_since = None
                 if time.monotonic() - began > timeout:
                     # The interruption was asked for long ago and the prompt is still on
-                    # the card. Say so rather than looping forever.
+                    # the card. Say so rather than looping forever, and do not call it
+                    # stopped: nobody verified that.
                     record["cancelOutcome"] = {"promptId": prompt_id, "confirmed": False,
                                                "unknown": True}
-                    return "cancelled"
+                    return "cancel_unconfirmed"
                 await asyncio.sleep(POLL_SECONDS)
                 continue
 
@@ -833,16 +1045,21 @@ class Runner:
         seg["videoSubfolder"] = video.get("subfolder") or ""
         seg["videoName"] = video["filename"]
         seg["finishedAt"] = int(time.time() * 1000)
+        timings = seg.setdefault("timings", {})
+        timings["finishedAt"] = seg["finishedAt"]
+        if timings.get("submittedAt"):
+            timings["segmentMs"] = max(0, seg["finishedAt"] - int(timings["submittedAt"]))
+        events.log(record["chainId"], "segment_video", segment=index,
+                   file=seg["video"], bytes=_size_of(absolute))
         if index < record["segments"]:
-            name = "h3_tail_%s_%02d.png" % (record["chainId"], index)
-            target = os.path.join(config.input_dir(), name)
             # Cutting the tail shells out to ffmpeg and can take minutes on a long
             # clip. Run off the event loop: this thread also serves every HTTP route,
             # and the phone polls it every two seconds.
             seg["state"] = SEG_EXTRACTING
             self._save(record)
+            version_id, target = tails.reserve(record["chainId"], seg, "auto")
             try:
-                seg["tail"] = await asyncio.to_thread(frame.extract_tail, absolute, target)
+                result = await asyncio.to_thread(frame.extract_tail, absolute, target)
             except frame.FrameError as error:
                 # The video is already on disk and its path is already in the record, so
                 # a later version can re-cut only the tail instead of regenerating the
@@ -850,7 +1067,14 @@ class Runner:
                 seg["tailError"] = getattr(error, "code", "frame_error")
                 seg["tailSource"] = absolute
                 raise
-            record["tail"] = name
+            seg["tail"] = result
+            version = tails.register(record["chainId"], seg, version_id, "auto",
+                                     source_video=seg.get("video"),
+                                     params={"atSeconds": result.get("atSeconds"),
+                                             "brightness": result.get("brightness")})
+            record["tail"] = version["file"]
+            events.log(record["chainId"], "tail_extracted", segment=index,
+                       version=version_id, file=version["file"])
         seg["state"] = SEG_DONE
         seg.pop("needsReconcile", None)
         # The video and the tail are on disk; if this write fails nobody can tell what
@@ -869,7 +1093,14 @@ class Runner:
         record["error"] = "segment %d: %s" % (seg["index"], message)
         record["stopRequested"] = False
         record["cancelRequested"] = False
-        self._save(record)
+        record["pauseRequested"] = False
+        record["cancelState"] = None
+        record["restartCheck"] = False
+        events.log(record.get("chainId"), "segment_failed", segment=seg.get("index"),
+                   message=message)
+        # The reason a chain stopped is the one thing nobody can re-derive, so it is
+        # written or the chain is protected.
+        self._commit(record, "failure")
 
     def _review(self, record: dict, seg: dict, message: str) -> None:
         """A segment whose outcome could not be established: nobody may guess it."""
@@ -882,7 +1113,191 @@ class Runner:
         record["needsReview"] = True
         record["state"] = store.FAILED
         record["error"] = "segment %d: %s" % (seg["index"], message)
+        record["stopRequested"] = False
+        record["pauseRequested"] = False
+        record["restartCheck"] = False
+        events.log(record.get("chainId"), "segment_unknown", segment=seg.get("index"),
+                   message=message)
+        self._commit(record, "review flag")
+
+    # -- repair (阶段 B) ----------------------------------------------------
+    def _segment(self, record: dict, index) -> dict | None:
+        for seg in record.get("segs") or []:
+            if seg.get("index") == index:
+                return seg
+        return None
+
+    def _idle(self, record: dict) -> str | None:
+        """Why this chain may not be edited right now, or None when it may."""
+        if record["state"] in (store.RUNNING, store.QUEUED):
+            return "still_running"
+        if self._busy(record):
+            return "still_running"
+        return None
+
+    def retry_segment(self, chain_id: str, index: int) -> dict:
+        """Runs segment [index] again, and everything after it.
+
+        The files already produced are never removed: the record stops pointing at them
+        and the new run writes its own. A user who re-runs a segment keeps the old video
+        to compare against, which is the whole reason for re-running it.
+        """
+        record = self.get(chain_id)
+        if not record:
+            return {"ok": False, "reason": "unknown_chain"}
+        if index < 1 or index > record["segments"]:
+            return {"ok": False, "reason": "bad_segment"}
+        blocked = self._idle(record)
+        if blocked:
+            return {"ok": False, "reason": blocked}
+        for seg in record["segs"][index - 1:]:
+            seg.setdefault("attempts", []).append({
+                "kind": "manual_retry", "at": int(time.time() * 1000),
+                "from": seg.get("state"), "promptId": seg.get("promptId"),
+            })
+            seg["state"] = SEG_PENDING
+            seg["promptId"] = None
+            seg["note"] = None
+            seg["stale"] = True
+            seg.pop("needsReconcile", None)
+            seg.pop("tailError", None)
+        # The tail the retried segment will start from is the one *before* it, so the
+        # chain-level pointer has to move back — otherwise segment `index` would begin
+        # from its own old last frame and the retry would be a continuation of itself.
+        previous = self._segment(record, index - 1) if index > 1 else None
+        record["tail"] = tails.path_of(previous) if previous else None
+        record["currentSegment"] = index
+        record["state"] = store.QUEUED
+        record["error"] = None
+        record["needsReview"] = False
+        record["storageFailed"] = False
+        record["stopRequested"] = False
+        record["pauseRequested"] = False
+        record["cancelRequested"] = False
+        record["cancelState"] = None
+        record["restartCheck"] = False
+        for seg in record["segs"][index - 1:]:
+            seg["restartResubmits"] = 0
+            seg["lostCount"] = 0
+        events.log(chain_id, "segment_retry", segment=index)
+        self.require(record)
+        self.ensure_started()
+        return {"ok": True, "chain": store.summary(record, with_segments=True)}
+
+    def set_manual_tail(self, chain_id: str, index: int, image: str) -> dict:
+        """Uses a picture from the input folder as segment [index]'s last frame."""
+        record = self.get(chain_id)
+        if not record:
+            return {"ok": False, "reason": "unknown_chain"}
+        if index < 1 or index >= record["segments"]:
+            # The last segment hands nothing forward; a tail there would never be read.
+            return {"ok": False, "reason": "bad_segment"}
+        blocked = self._idle(record)
+        if blocked:
+            return {"ok": False, "reason": blocked}
+        seg = self._segment(record, index)
+        if seg is None:
+            return {"ok": False, "reason": "bad_segment"}
+        try:
+            version = tails.adopt_manual(chain_id, seg, image)
+        except (ValueError, OSError) as error:
+            return {"ok": False, "reason": "bad_image", "message": str(error)}
+        record["tail"] = version["file"]
+        self._mark_stale(record, index)
+        events.log(chain_id, "tail_manual", segment=index, version=version["id"], file=image)
+        self.require(record)
+        return {"ok": True, "tail": version, "chain": store.summary(record, with_segments=True)}
+
+    def reextract_tail(self, chain_id: str, index: int) -> dict:
+        """Cuts the tail of segment [index] again from its own video, as a new version."""
+        record = self.get(chain_id)
+        if not record:
+            return {"ok": False, "reason": "unknown_chain"}
+        if index < 1 or index >= record["segments"]:
+            return {"ok": False, "reason": "bad_segment"}
+        blocked = self._idle(record)
+        if blocked:
+            return {"ok": False, "reason": blocked}
+        seg = self._segment(record, index)
+        if seg is None or not seg.get("video"):
+            return {"ok": False, "reason": "no_video"}
+        source = os.path.join(_folder(seg.get("videoType") or "output"),
+                              seg.get("videoSubfolder") or "", seg.get("videoName") or "")
+        if not os.path.isfile(source):
+            source = os.path.join(config.output_dir(), seg["video"])
+        return {"ok": True, "source": source, "segment": index, "chainId": chain_id}
+
+    def commit_reextract(self, chain_id: str, index: int, source: str,
+                         result: dict) -> dict:
+        """Stores an already-cut tail. Separate so the cutting can run off the loop."""
+        record = self.get(chain_id)
+        if not record:
+            return {"ok": False, "reason": "unknown_chain"}
+        seg = self._segment(record, index)
+        if seg is None:
+            return {"ok": False, "reason": "bad_segment"}
+        version = tails.register(chain_id, seg, result["versionId"], "reextract",
+                                 source_video=seg.get("video"),
+                                 params={"atSeconds": result.get("atSeconds"),
+                                         "brightness": result.get("brightness")})
+        seg["tail"] = {"path": result.get("path"), "atSeconds": result.get("atSeconds"),
+                       "brightness": result.get("brightness")}
+        record["tail"] = version["file"]
+        self._mark_stale(record, index)
+        events.log(chain_id, "tail_reextract", segment=index, version=version["id"])
+        self.require(record)
+        return {"ok": True, "tail": version, "chain": store.summary(record, with_segments=True)}
+
+    def _mark_stale(self, record: dict, index: int) -> None:
+        """Everything after a changed tail no longer started from what it started from."""
+        for seg in record.get("segs") or []:
+            if int(seg.get("index") or 0) > index and seg.get("state") == SEG_DONE:
+                seg["stale"] = True
+
+    def verify_segment(self, chain_id: str, index: int, kind: str = "video") -> dict:
+        """Checks one recorded file is really there and readable. Never re-renders."""
+        record = self.get(chain_id)
+        if not record:
+            return {"ok": False, "reason": "unknown_chain"}
+        seg = self._segment(record, index)
+        if seg is None:
+            return {"ok": False, "reason": "bad_segment"}
+        if kind == "tail":
+            path = tails.path_of(seg)
+            if path:
+                path = os.path.join(config.input_dir(), path)
+        else:
+            path = None
+            if seg.get("video"):
+                path = os.path.join(_folder(seg.get("videoType") or "output"),
+                                    seg.get("videoSubfolder") or "",
+                                    seg.get("videoName") or "")
+                if not os.path.isfile(path):
+                    path = os.path.join(config.output_dir(), seg["video"])
+        result = integrity.check(path, "image" if kind == "tail" else "video")
+        target = "integrity" if kind != "tail" else "tailIntegrity"
+        seg[target] = result
+        record["segmentsChecked"] = int(record.get("segmentsChecked") or 0) + 1
+        events.log(chain_id, "integrity", segment=index, kind=kind,
+                   status=result.get("status"), reason=result.get("reason"))
         self._save(record)
+        return {"ok": True, "segment": index, "kind": kind, "result": result,
+                "brief": integrity.brief(result)}
+
+    def archive(self, chain_id: str, flag: bool = True) -> dict:
+        record = self.get(chain_id)
+        if not record:
+            return {"ok": False, "reason": "unknown_chain"}
+        reason = history.protected(record)
+        if reason:
+            return {"ok": False, "reason": "protected", "message": reason}
+        history.archive(record, flag)
+        events.log(chain_id, "archived" if flag else "unarchived")
+        self.require(record)
+        return {"ok": True, "chain": store.summary(record)}
+
+    def events_of(self, chain_id: str, limit: int = 200) -> list[dict]:
+        return events.read(chain_id, limit)
 
     # -- reads -------------------------------------------------------------
     def _file(self, index: int, kind: str, item: dict) -> dict:
@@ -924,13 +1339,32 @@ class Runner:
                     "subfolder": seg.get("videoSubfolder") or os.path.dirname(video),
                     "type": seg.get("videoType") or "output",
                 }))
-            tail = seg.get("tail")
-            if isinstance(tail, dict) and tail.get("path"):
-                # The tail lives in the input folder, not beside the videos.
-                name = os.path.basename(tail["path"])
-                files.append(self._file(seg["index"], "tail", {
-                    "filename": name, "subfolder": "", "type": "input",
-                }))
+            # Every version of this segment's tail, newest first, with the one later
+            # segments actually start from marked. An older version still resolves:
+            # nothing was overwritten, so `?tail=v001` can still be handed back.
+            for version in reversed(tails.versions(seg)):
+                name = str(version.get("file") or "")
+                if not name:
+                    continue
+                files.append({
+                    "index": seg["index"], "kind": "tail", "path": name,
+                    "subfolder": os.path.dirname(name), "filename": os.path.basename(name),
+                    "type": "input",
+                    "versionId": version.get("id"),
+                    "active": version.get("id") == seg.get("activeTailVersionId"),
+                    "source": version.get("source"),
+                    "bytes": version.get("bytes"),
+                    "sizeKnown": version.get("bytes") is not None,
+                    "createdAt": version.get("createdAt"),
+                })
+            if not tails.versions(seg):
+                tail = seg.get("tail")
+                if isinstance(tail, dict) and tail.get("path"):
+                    # A 1.2.1 chain: one file, kept where the cutter put it.
+                    name = os.path.basename(tail["path"])
+                    files.append(self._file(seg["index"], "tail", {
+                        "filename": name, "subfolder": "", "type": "input",
+                    }))
         return {"chainId": chain_id, "files": files, "claimed": bool(record.get("claimed"))}
 
     def claim(self, chain_id: str) -> dict | None:

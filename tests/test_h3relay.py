@@ -579,6 +579,377 @@ class ApiTests(Scratch):
             del self.patches[-2:]
 
 
+class RestartJudgementTests(Scratch):
+    """What an inherited prompt id means once ComfyUI's in-memory history is gone."""
+
+    def judge(self, seg, history, live):
+        case = self.case()
+        record = self.record()
+        with mock.patch.object(runner, "_history", lambda pid: history), \
+                mock.patch.object(runner, "_live", lambda pid: live):
+            return case._resolve_restart(record, seg)
+
+    def test_acknowledged_prompt_that_vanished_is_resubmitted_once(self):
+        seg = {"state": runner.SEG_QUEUED, "promptId": "p1", "receipted": True}
+        self.assertEqual(self.judge(seg, (runner.ABSENT, None), runner.ABSENT), "resubmit")
+
+    def test_second_judgement_refuses_to_resubmit(self):
+        seg = {"state": runner.SEG_QUEUED, "promptId": "p1", "receipted": True,
+               "restartResubmits": runner.MAX_RESTART_RESUBMITS}
+        self.assertEqual(self.judge(seg, (runner.ABSENT, None), runner.ABSENT), "unknown")
+
+    def test_prompt_still_queued_is_waited_on(self):
+        seg = {"state": runner.SEG_RUNNING, "promptId": "p1", "receipted": True}
+        self.assertEqual(self.judge(seg, (runner.ABSENT, None), runner.PRESENT), "wait")
+
+    def test_unacknowledged_submit_is_never_guessed(self):
+        seg = {"state": runner.SEG_QUEUED, "promptId": "p1", "receipted": False,
+               "needsReconcile": True}
+        self.assertEqual(self.judge(seg, (runner.ABSENT, None), runner.ABSENT), "unknown")
+
+    def test_unreadable_queue_holds_the_judgement(self):
+        seg = {"state": runner.SEG_RUNNING, "promptId": "p1", "receipted": True}
+        self.assertEqual(self.judge(seg, (runner.UNKNOWN, None), runner.UNKNOWN), "wait")
+
+    def test_restart_check_leaves_the_segment_pending_after_resubmit(self):
+        case = self.case()
+        record = store.save(self.record(count=1))
+        case.records[record["chainId"]] = record
+        record.update({"state": store.QUEUED, "restartCheck": True, "currentSegment": 1})
+        record["segs"][0].update({"state": runner.SEG_RUNNING, "promptId": "p1",
+                                  "receipted": True})
+        submitted = []
+
+        async def fake_submit(prompt, prompt_id):
+            submitted.append(prompt_id)
+            raise runner.SubmitError("stop here")
+
+        with mock.patch.object(runner, "_history", lambda pid: (runner.ABSENT, None)), \
+                mock.patch.object(runner, "_live", lambda pid: runner.ABSENT), \
+                mock.patch.object(runner, "submit", fake_submit):
+            asyncio.run(case._run(record))
+        self.assertFalse(record["restartCheck"])
+        self.assertEqual(record["segs"][0]["restartResubmits"], 1)
+        self.assertEqual(len(submitted), 1, "the segment was not sent exactly once again")
+
+
+class CancelHonestyTests(WaitTests):
+    """A stop asked for too late must not relabel a finished segment."""
+
+    def test_history_wins_over_a_pending_cancel(self):
+        case = self.case()
+        record = self.record()
+        record["state"] = store.RUNNING
+        record["cancelRequested"] = True
+        record["segs"][0]["promptId"] = "p1"
+        outcome = self.wait(case, record,
+                            [(runner.FOUND, {"status": {"status_str": "success"}})],
+                            [runner.ABSENT])
+        self.assertEqual(outcome, "success")
+        self.assertFalse(record["cancelRequested"])
+
+    def test_unreadable_cancel_is_not_reported_as_stopped(self):
+        case = self.case()
+        record = self.record()
+        record["state"] = store.RUNNING
+        record["cancelRequested"] = True
+        record["segs"][0]["promptId"] = "p1"
+        outcome = self.wait(case, record, [(runner.UNKNOWN, None), (runner.UNKNOWN, None)],
+                            [runner.UNKNOWN, runner.UNKNOWN])
+        self.assertEqual(outcome, "cancel_unconfirmed")
+
+
+class StoreRobustnessTests(Scratch):
+    def test_text_schema_version_is_isolated_to_its_file(self):
+        store.save(self.record("good", count=1))
+        with open(os.path.join(self.folder, "odd.json"), "w", encoding="utf-8") as handle:
+            json.dump({"chainId": "odd", "schemaVersion": "abc"}, handle)
+        rows = {chain_id: problem for chain_id, _record, problem in store.scan()}
+        self.assertEqual(rows["odd"], store.SCHEMA)
+        self.assertIsNone(rows["good"], "one bad file took the whole listing down")
+
+    def test_unreadable_folder_is_reported_not_read_as_empty(self):
+        with mock.patch.object(runner.config, "CHAINS_PATH",
+                               os.path.join(self.folder, "gone")):
+            with mock.patch.object(store.config, "CHAINS_PATH",
+                                   os.path.join(self.folder, "gone")):
+                with self.assertRaises(store.StoreUnavailable):
+                    store.scan()
+                rows, error = store.scan_safe()
+        self.assertEqual(rows, [])
+        self.assertTrue(error)
+
+    def test_failed_backup_blocks_the_rewrite(self):
+        legacy = {"chainId": "old", "segments": 1, "state": "done", "currentSegment": 1,
+                  "segs": [{"index": 1, "state": "done"}], "plan": plan(1)}
+        path = os.path.join(self.folder, "old.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(legacy, handle)
+        record, _ = store.read("old")
+        with mock.patch.object(store, "backup", lambda chain_id: None):
+            with self.assertRaises(OSError):
+                store.save(record)
+        with open(path, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle), legacy, "an upgrade overwrote the original")
+
+
+class NumericGateTests(ApiTests):
+    def create(self, params):
+        return asyncio.run(self.api.create_chain(self.Request({
+            "chainId": "c1", "templateId": "itv_h3_mobile_r2v", "segments": 1,
+            "plan": [{"prompt": "a", "references": ["a.png"], "params": params}],
+            "numbering": {"prefix": "x"}})))
+
+    def test_non_finite_and_overflowing_numbers_are_refused(self):
+        open(os.path.join(self.inp, "a.png"), "wb").close()
+        for value in (float("nan"), float("inf"), 10 ** 400):
+            response = self.create({"width": value})
+            self.assertEqual(response.status, 400, value)
+            self.assertEqual(self.body(response)["error"], "bad_plan")
+
+    def test_out_of_range_values_are_refused_by_name(self):
+        open(os.path.join(self.inp, "a.png"), "wb").close()
+        for params in ({"width": 0}, {"height": 99999}, {"steps": 0}, {"fps": 0},
+                       {"seconds": -1}):
+            response = self.create(params)
+            self.assertEqual(response.status, 400, params)
+            self.assertIn("must be between", self.body(response)["message"])
+
+
+class TailVersionTests(Scratch):
+    def test_a_new_version_never_replaces_the_old_one(self):
+        from h3relay import tail as tails
+        seg = {"index": 1, "tailVersions": []}
+        first_id, first = tails.reserve("c1", seg, "auto")
+        os.makedirs(os.path.dirname(first), exist_ok=True)
+        with open(first, "wb") as handle:
+            handle.write(b"one")
+        tails.register("c1", seg, first_id, "auto")
+        second_id, second = tails.reserve("c1", seg, "auto")
+        with open(second, "wb") as handle:
+            handle.write(b"two")
+        tails.register("c1", seg, second_id, "auto")
+        self.assertEqual([v["id"] for v in seg["tailVersions"]], ["v001", "v002"])
+        self.assertTrue(os.path.isfile(first), "the older tail was overwritten")
+        self.assertEqual(seg["activeTailVersionId"], "v002")
+        self.assertEqual(tails.path_of(seg), "h3_tails/c1/v002.png")
+
+    def test_a_legacy_tail_is_still_readable(self):
+        from h3relay import tail as tails
+        seg = {"index": 1, "tail": {"path": "/tmp/h3_tail_c1_01.png"}}
+        self.assertEqual(tails.path_of(seg), "/tmp/h3_tail_c1_01.png")
+
+
+class RetryTests(Scratch):
+    def test_retry_resets_from_that_segment_and_keeps_the_files(self):
+        case = self.case()
+        record = store.save(self.record(count=3))
+        case.records[record["chainId"]] = record
+        video = os.path.join(self.out, "one.mp4")
+        with open(video, "wb") as handle:
+            handle.write(b"v")
+        record["state"] = store.FAILED
+        record["segments"] = 3
+        record["segs"][0].update({"state": runner.SEG_DONE, "video": "one.mp4",
+                                  "videoName": "one.mp4", "videoType": "output"})
+        record["segs"][1].update({"state": runner.SEG_FAILED, "note": "boom"})
+        record["segs"][2].update({"state": runner.SEG_PENDING})
+        with mock.patch.object(case, "ensure_started", lambda: None):
+            outcome = case.retry_segment(record["chainId"], 2)
+        self.assertTrue(outcome["ok"])
+        self.assertEqual(record["currentSegment"], 2)
+        self.assertEqual(record["segs"][0]["state"], runner.SEG_DONE)
+        self.assertEqual(record["segs"][1]["state"], runner.SEG_PENDING)
+        self.assertTrue(record["segs"][1]["stale"])
+        self.assertEqual(record["segs"][1]["attempts"][-1]["kind"], "manual_retry")
+        self.assertTrue(os.path.isfile(video), "retrying deleted an already produced video")
+
+    def test_retry_is_refused_while_running(self):
+        case = self.case()
+        record = store.save(self.record())
+        case.records[record["chainId"]] = record
+        record["state"] = store.RUNNING
+        self.assertEqual(case.retry_segment(record["chainId"], 1)["reason"], "still_running")
+
+
+class HistoryTests(Scratch):
+    def test_filters_and_archived_handling(self):
+        from h3relay import history
+        done = self.record("a", count=1)
+        done["state"] = store.DONE
+        done["segs"][0]["state"] = runner.SEG_DONE
+        broken = self.record("b", count=1)
+        broken["state"] = store.FAILED
+        broken["needsReview"] = True
+        page, total = history.query([done, broken], status="finished")
+        self.assertEqual([item["chainId"] for item in page], ["a"])
+        page, total = history.query([done, broken], status="active")
+        self.assertEqual(page, [])
+        self.assertTrue(history.protected(broken))
+        self.assertIsNone(history.protected(done))
+
+    def test_archive_is_refused_for_a_record_awaiting_review(self):
+        case = self.case()
+        record = store.save(self.record(count=1))
+        case.records[record["chainId"]] = record
+        record["needsReview"] = True
+        self.assertEqual(case.archive(record["chainId"])["reason"], "protected")
+
+
+class SchedulerTests(Scratch):
+    def test_priority_orders_the_queue_without_touching_a_running_chain(self):
+        from h3relay import scheduler
+        low = self.record("low", count=1)
+        low["state"] = store.QUEUED
+        high = self.record("high", count=1)
+        high["state"] = store.QUEUED
+        scheduler.set_priority(high, 50)
+        self.assertEqual([item["chainId"] for item in scheduler.order([low, high])],
+                         ["high", "low"])
+        running = self.record("running", count=1)
+        running["state"] = store.RUNNING
+        with self.assertRaises(ValueError):
+            scheduler.set_priority(running, 1)
+
+    def test_priority_is_bounded(self):
+        from h3relay import scheduler
+        record = self.record("c1", count=1)
+        record["state"] = store.QUEUED
+        with self.assertRaises(ValueError):
+            scheduler.set_priority(record, scheduler.MAX_PRIORITY + 1)
+
+
+class ProjectTests(Scratch):
+    def test_export_and_import_round_trip(self):
+        from h3relay import projects
+        open(os.path.join(self.inp, "a.png"), "wb").close()
+        record = self.record(count=2)
+        record["plan"][0]["graph"] = {"1": {"class_type": "SaveVideo",
+                                           "inputs": {"filename_prefix": "x"}}}
+        payload = projects.export(record, include_graphs=True)
+        loaded, issues = projects.load(payload)
+        self.assertEqual(issues, [])
+        self.assertEqual(len(loaded["project"]["plan"]), 2)
+        self.assertIn("1", loaded["project"]["plan"][0]["graph"])
+
+    def test_a_package_that_escapes_the_folder_is_refused(self):
+        import io
+        import zipfile
+        from h3relay import projects
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as bundle:
+            bundle.writestr("../evil.json", "{}")
+        with self.assertRaises(ValueError):
+            projects.load(buffer.getvalue())
+
+
+class DiagnosticsTests(Scratch):
+    def test_bundle_lists_every_file_with_a_hash(self):
+        import io
+        import zipfile
+        from h3relay import diagnostics
+        record = self.record(count=1)
+        payload = diagnostics.build(record, include_prompts=False, include_graph=False)
+        with zipfile.ZipFile(io.BytesIO(payload)) as bundle:
+            names = set(bundle.namelist())
+            manifest = json.loads(bundle.read("manifest.json"))
+        self.assertTrue({"chain.json", "events.jsonl", "environment.json",
+                         "results.json", "manifest.json"} <= names)
+        for row in manifest["files"]:
+            self.assertEqual(len(row["sha256"]), 64)
+        self.assertNotIn("p1", json.loads(zipfile.ZipFile(io.BytesIO(payload)).read("chain.json")).get("prompts", ""))
+
+
+class StreamTests(Scratch):
+    def test_events_are_numbered_and_readable(self):
+        from h3relay import events
+        with mock.patch.object(events, "folder", lambda: self.folder):
+            events.log("c1", "segment_submitted", segment=1)
+            events.log("c1", "segment_video", segment=1, bytes=10)
+            rows = events.read("c1")
+        self.assertEqual([row["event"] for row in rows], ["segment_submitted", "segment_video"])
+        self.assertLess(rows[0]["seq"], rows[1]["seq"])
+
+
+class CapabilityTests(ApiTests):
+    def test_info_lists_capabilities_and_schema(self):
+        from h3relay import VERSION
+        payload = self.api._info()
+        self.assertEqual(payload["version"], VERSION)
+        for name in ("segmentRetry", "tailReextract", "manualTail", "integrityCheck",
+                     "projectImportExport", "queuePriority", "eventStream"):
+            self.assertIn(name, payload["capabilities"])
+        self.assertEqual(payload["schemaVersion"], store.SCHEMA_VERSION)
+
+
+class HistoryRouteTests(Scratch):
+    """The route must hand the filter the same words the filter expects.
+
+    Boolean versus "hide"/"only"/"all" is the kind of mismatch that returns an empty
+    list with a 200, which looks exactly like "no history yet".
+    """
+
+    Request = ApiTests.Request
+    body = ApiTests.body
+
+    def setUp(self):
+        super().setUp()
+        from h3relay import api
+        self.api = api
+        self.patches.append(mock.patch.object(api.config, "enabled", lambda: True))
+        for patch in self.patches[len(self.patches) - 1:]:
+            patch.start()
+
+    def run_list(self, query):
+        done = store.save(self.record("c1", count=1))
+        done["state"] = store.DONE
+        patches = [mock.patch.object(self.api.runner.RUNNER, "records", {"c1": done}),
+                   mock.patch.object(self.api.runner.RUNNER, "_loaded", True)]
+        for patch in patches:
+            patch.start()
+        try:
+            response = asyncio.run(self.api.history_list(self.Request(None, query=query)))
+        finally:
+            for patch in patches:
+                patch.stop()
+        self.assertEqual(response.status, 200)
+        return self.body(response)
+
+    def test_ordinary_history_is_not_empty(self):
+        payload = self.run_list({})
+        self.assertEqual(payload["total"], 1)
+        self.assertEqual(payload["chains"][0]["chainId"], "c1")
+
+    def test_archived_is_hidden_by_default_and_listed_when_asked(self):
+        self.assertEqual(self.run_list({"archived": "only"})["total"], 0)
+        self.assertEqual(self.run_list({"archived": "all"})["total"], 1)
+
+
+class CleanupTests(ApiTests):
+    def test_protected_records_are_refused_by_the_backend(self):
+        done = store.save(self.record("done", count=1))
+        broken = store.save(self.record("broken", count=1))
+        done["state"] = store.DONE
+        broken["state"] = store.FAILED
+        broken["needsReview"] = True
+        patches = [mock.patch.object(self.api.runner.RUNNER, "records",
+                                     {"done": done, "broken": broken}),
+                   mock.patch.object(self.api.runner.RUNNER, "_loaded", True)]
+        for patch in patches:
+            patch.start()
+        try:
+            response = asyncio.run(self.api.chain_cleanup(
+                self.Request({"chainIds": ["done", "broken"]})))
+        finally:
+            for patch in patches:
+                patch.stop()
+        payload = self.body(response)
+        self.assertEqual(payload["removed"], ["done"])
+        self.assertEqual(payload["refused"][0]["chainId"], "broken")
+        self.assertEqual(payload["refused"][0]["reason"], "protected")
+        self.assertTrue(os.path.exists(os.path.join(self.folder, "broken.json")))
+
+
 if __name__ == "__main__":
     unittest.main()
 

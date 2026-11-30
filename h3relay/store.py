@@ -38,7 +38,8 @@ TERMINAL = (DONE, FAILED, STOPPED)
 
 # 1 was the implicit shape of 1.2.0 and earlier (no `schemaVersion` field at all).
 # 2 adds schemaVersion, planHashVersion, needsReview and cancelRequested.
-SCHEMA_VERSION = 2
+# 3 adds attempts, tail versions, timings, integrity, priority and archival.
+SCHEMA_VERSION = 3
 
 # Why a record could not be read. Only MISSING is normal.
 MISSING = "missing"
@@ -47,6 +48,28 @@ PERMISSION = "permission"
 SCHEMA = "schema"
 
 BACKUP_DIR = ".backup"
+
+
+class StoreUnavailable(OSError):
+    """The chains folder itself could not be listed. Not the same as "no chains"."""
+
+
+def _version_of(raw: dict) -> int | None:
+    """The record's schema version, or None when it predates the field.
+
+    A hand-edited or half-written file can carry anything here. `int()` on "abc"
+    used to raise out of [read], and one bad file took the whole listing down with it.
+    """
+    if "schemaVersion" not in raw:
+        return None
+    value = raw.get("schemaVersion")
+    if isinstance(value, bool):
+        raise ValueError("schemaVersion is a boolean")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    raise ValueError("schemaVersion is not a whole number: %r" % (value,))
 
 
 def valid_id(chain_id: str) -> bool:
@@ -66,10 +89,11 @@ def save(record: dict) -> dict:
     """
     path = _path(record["chainId"])
     if _is_legacy(path):
-        # 1.2.0 wrote no schemaVersion. The first time such a record is rewritten, the
-        # original is copied aside: an upgrade must not be the moment a record becomes
-        # unreadable with nothing to go back to.
-        backup(record["chainId"])
+        # A record from an older schema is copied aside before its first rewrite. If
+        # that copy cannot be made, the original is left exactly as it is: an upgrade
+        # must never be the moment a record becomes unrecoverable.
+        if backup(record["chainId"]) is None:
+            raise OSError("the original record could not be backed up before rewriting it")
     record["schemaVersion"] = SCHEMA_VERSION
     record["updatedAt"] = int(time.time() * 1000)
     tmp = path + ".tmp"
@@ -128,13 +152,18 @@ def read(chain_id: str) -> tuple[dict | None, str | None]:
     if not isinstance(raw, dict) or not raw.get("chainId"):
         LOGGER.error("chain %s has no chainId", chain_id)
         return None, CORRUPT
-    version = raw.get("schemaVersion")
-    if version is not None and int(version) > SCHEMA_VERSION:
+    try:
+        version = _version_of(raw)
+    except ValueError as error:
+        # Isolated to this one file: the rest of the folder still reads normally.
+        LOGGER.error("chain %s: %s", chain_id, error)
+        return None, SCHEMA
+    if version is not None and version > SCHEMA_VERSION:
         # Written by a newer plugin. Reading it anyway would let this version write
         # a shape it does not understand back over it.
         LOGGER.error("chain %s uses schema %s, newer than %d", chain_id, version, SCHEMA_VERSION)
         return None, SCHEMA
-    if version is None:
+    if version is None or version < SCHEMA_VERSION:
         raw = _migrate(raw)
     return raw, None
 
@@ -151,6 +180,14 @@ def _migrate(record: dict) -> dict:
     record.setdefault("cancelRequested", False)
     record.setdefault("pauseRequested", False)
     record.setdefault("stopRequested", False)
+    # Added in schema 3. Defaults are deliberately neutral: an old chain must not look
+    # as if it had been reordered, archived or checked when it never was.
+    record.setdefault("priority", 0)
+    record.setdefault("queuedAt", record.get("createdAt"))
+    record.setdefault("archived", False)
+    record.setdefault("archivedAt", None)
+    record.setdefault("cancelState", None)
+    record.setdefault("segmentsChecked", 0)
     if not isinstance(record.get("segs"), list):
         record["segs"] = []
     for seg in record["segs"]:
@@ -159,6 +196,11 @@ def _migrate(record: dict) -> dict:
             # 1.2.0 kept the video as a flat "subfolder/name" string. The type was
             # lost then, so it stays unknown until a new run records one.
             seg.setdefault("videoType", None)
+            seg.setdefault("attempts", [])
+            seg.setdefault("tailVersions", [])
+            seg.setdefault("timings", {})
+            seg.setdefault("integrity", None)
+            seg.setdefault("stale", False)
     return record
 
 
@@ -176,16 +218,25 @@ def backup(chain_id: str) -> str | None:
         os.makedirs(folder, exist_ok=True)
         target = os.path.join(folder, chain_id + ".json")
         with open(path, "rb") as source, open(target, "wb") as sink:
-            sink.write(source.read())
+            payload = source.read()
+            sink.write(payload)
+            sink.flush()
+            os.fsync(sink.fileno())
+        # A backup that cannot be read back is not a backup. Verifying it here is what
+        # lets `save` treat "no copy" as a hard stop instead of a warning.
+        if os.path.getsize(target) != len(payload):
+            LOGGER.error("chain %s: the backup copy is a different size", chain_id)
+            return None
+        json.loads(payload.decode("utf-8"))
         return target
-    except OSError as error:
+    except (OSError, ValueError) as error:
         LOGGER.warning("could not back up chain %s: %s", chain_id, type(error).__name__)
         return None
 
 
 def all_records() -> list[dict]:
     out = []
-    for chain_id, record, _ in scan():
+    for chain_id, record, _ in scan_safe()[0]:
         if record:
             out.append(record)
     out.sort(key=lambda item: item.get("createdAt") or 0)
@@ -193,11 +244,16 @@ def all_records() -> list[dict]:
 
 
 def scan() -> list[tuple[str, dict | None, str | None]]:
-    """Every record file as (chain id, record or None, problem or None)."""
+    """Every record file as (chain id, record or None, problem or None).
+
+    An unreadable folder raises instead of returning nothing: "there are no chains" and
+    "the folder cannot be read" look identical to a caller that only sees an empty list,
+    and one of them means the user's history appears to have vanished.
+    """
     try:
         names = os.listdir(config.CHAINS_PATH)
-    except OSError:
-        return []
+    except OSError as error:
+        raise StoreUnavailable("the chains folder cannot be read: %s" % type(error).__name__)
     out = []
     for name in sorted(names):
         if not name.endswith(".json"):
@@ -210,10 +266,18 @@ def scan() -> list[tuple[str, dict | None, str | None]]:
     return out
 
 
+def scan_safe() -> tuple[list[tuple[str, dict | None, str | None]], str | None]:
+    """(rows, error). For read-only callers that must still answer when the folder fails."""
+    try:
+        return scan(), None
+    except StoreUnavailable as error:
+        return [], str(error)
+
+
 def problems() -> list[dict]:
     """Records that exist on disk but cannot be used, with the reason."""
     out = []
-    for chain_id, record, problem in scan():
+    for chain_id, record, problem in scan_safe()[0]:
         if record is None and problem:
             out.append({"chainId": chain_id, "problem": problem})
     return out
@@ -286,9 +350,19 @@ def new_record(chain_id: str, template_id: str, template_hash: str, plan: list[d
         "pauseRequested": False,
         "stopRequested": False,
         "cancelRequested": False,
+        # Persisted control intent: "pending" while a hard stop is unconfirmed,
+        # "unknown" once waiting on it stopped being honest.
+        "cancelState": None,
+        "priority": 0,
+        "queuedAt": now,
+        "archived": False,
+        "archivedAt": None,
         "segs": [
             {"index": index + 1, "state": "pending", "promptId": None, "video": None,
-             "videoType": None, "tail": None, "note": None}
+             "videoType": None, "tail": None, "note": None,
+             "attemptId": None, "attempts": [], "tailVersions": [],
+             "activeTailVersionId": None, "timings": {"createdAt": now},
+             "integrity": None, "stale": False}
             for index in range(segments)
         ],
     }
@@ -335,6 +409,21 @@ def summary(record: dict, with_segments: bool = False) -> dict:
         # The chain stopped because its own state could not be written; the phone shows
         # 「状态保存失败，任务已进入保护状态」 instead of a bare failure.
         "storageFailed": bool(record.get("storageFailed")),
+        # A hard stop whose prompt is not yet confirmed gone. The chain is still
+        # reporting "running", and the sidebar says 「正在停止」 from this field rather
+        # than from the state, which is what keeps "stopped" honest.
+        "cancelState": record.get("cancelState"),
+        "archived": bool(record.get("archived")),
+        "priority": int(record.get("priority") or 0),
+        "needsReconcile": any(seg.get("needsReconcile") for seg in segs),
+        "checked": sum(1 for seg in segs if (seg.get("integrity") or {}).get("status") == "valid"),
+        "broken": sum(1 for seg in segs if (seg.get("integrity") or {}).get("status") == "invalid"),
+        "stale": sum(1 for seg in segs if seg.get("stale")),
+        "tails": sum(1 for seg in segs if seg.get("tailVersions")),
+        "parentChainId": record.get("parentChainId"),
+        "parentSegmentIndex": record.get("parentSegmentIndex"),
+        "queuedAt": record.get("queuedAt") or record.get("createdAt"),
+        "archivedAt": record.get("archivedAt"),
     }
     if with_segments:
         body["segments"] = segs

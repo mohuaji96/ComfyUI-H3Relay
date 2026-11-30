@@ -116,6 +116,7 @@ const CSS = `
 .h3r-btn:hover:not([disabled]) { border-color: var(--fg-color, #888); }
 .h3r-btn[disabled] { opacity: .45; cursor: default; }
 .h3r-btn.danger { color: #e0776f; border-color: #6b3a37; }
+.h3r-btn.on { color: var(--fg-color, #eee); border-color: var(--fg-color, #888); }
 .h3r-card {
     border: 1px solid var(--border-color, #3a3a3a);
     border-radius: 8px;
@@ -237,6 +238,30 @@ const CSS = `
     line-height: 1.6;
     padding: 22px 6px;
 }
+/* Row-level tools: small enough to sit beside a segment without pushing it out. */
+.h3r-mini {
+    flex: 0 0 auto;
+    padding: 1px 5px;
+    font-size: 10px;
+    line-height: 1.5;
+    border-radius: 5px;
+    border: 1px solid var(--border-color, #4a4a4a);
+    background: transparent;
+    color: var(--descrip-text, #a8a8a8);
+    cursor: pointer;
+}
+.h3r-mini:hover { color: var(--fg-color, #eee); border-color: var(--fg-color, #eee); }
+.h3r-tag {
+    flex: 0 0 auto;
+    font-size: 9.5px;
+    padding: 0 4px;
+    border-radius: 4px;
+    border: 1px solid var(--border-color, #4a4a4a);
+    color: var(--descrip-text, #8a8a8a);
+}
+.h3r-tag.good { color: #5fa86a; border-color: #3f6d46; }
+.h3r-tag.bad { color: #c9675f; border-color: #7a3f3a; }
+.h3r-tag.warn { color: #c8a24a; border-color: #7a6630; }
 `;
 
 function el(tag, cls, text) {
@@ -286,6 +311,10 @@ class RelayPanel {
         this.details = new Map();
         this.pendingStop = new Map();
         this.pendingDelete = new Map();
+        // Off by default: an archived chain is kept, not shown. The toggle is the only
+        // way back to it, which is what makes archiving useful instead of confusing.
+        this.showArchived = false;
+        this.capabilities = [];
         this.onVisibility = () => {
             if (document.visibilityState === "visible") this.load();
         };
@@ -360,9 +389,10 @@ class RelayPanel {
         try {
             const [info, list] = await Promise.all([
                 this.request("/h3relay/info"),
-                this.request("/h3relay/chains"),
+                this.request(`/h3relay/chains${this.showArchived ? "?archived=all" : ""}`),
             ]);
             this.info = info;
+            this.capabilities = Array.isArray(info.capabilities) ? info.capabilities : [];
             this.chains = list.chains || [];
             this.failure = "";
             this.pruneDetails();
@@ -441,35 +471,84 @@ class RelayPanel {
         }
     }
 
-    /** Clears what is already over, one record at a time; nothing running is touched. */
+    /**
+     * Clears what is already over in one request. The server refuses every protected
+     * record by itself, so a chain waiting on a person cannot be swept away by a button
+     * whose filter drifted out of date.
+     */
     async cleanFinished() {
-        const over = this.chains.filter((record) =>
-            record.state === "done" || record.state === "failed" || record.state === "stopped");
-        if (!over.length) {
+        const candidates = this.chains
+            .filter((record) => !record.archived)
+            .filter((record) => record.state === "done" || record.state === "failed"
+                || record.state === "stopped")
+            .filter((record) => !record.needsReview && !record.storageFailed
+                && !record.cancelRequested && record.state !== "unknown")
+            .map((record) => record.chainId);
+        if (!candidates.length) {
             this.failure = "";
             this.notice = "没有可清理的记录";
             this.paint();
             return;
         }
-        this.notice = `正在清理 ${over.length} 条…`;
+        this.notice = `正在清理 ${candidates.length} 条…`;
         this.paint();
-        let gone = 0;
-        for (const record of over) {
-            try {
-                await this.request(`/h3relay/chain/${encodeURIComponent(record.chainId)}?outputs=0`, { method: "DELETE" });
-                this.folded.delete(record.chainId);
-                this.details.delete(record.chainId);
-                gone += 1;
-            } catch (error) {
-                this.actionError.set(record.chainId, error.message || "删除失败");
+        try {
+            const result = await this.request("/h3relay/chains/cleanup", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ chainIds: candidates, outputs: false }),
+            });
+            for (const chainId of result.removed || []) {
+                this.folded.delete(chainId);
+                this.details.delete(chainId);
             }
+            const refused = result.refused || [];
+            this.notice = refused.length
+                ? `已清理 ${(result.removed || []).length} 条，${refused.length} 条需人工确认，已保留`
+                : `已清理 ${(result.removed || []).length} 条记录，视频都还在`;
+        } catch (error) {
+            this.notice = `清理失败：${error.message || "操作失败"}`;
         }
-        this.notice = `已清理 ${gone} 条记录，视频都还在`;
         await this.load();
         setTimeout(() => {
             this.notice = "";
             this.paint();
         }, 4000);
+    }
+
+    /** One segment tool: retry, verify, or a tail change. Errors stay beside the chain. */
+    async segment(record, index, action, body) {
+        this.actionError.delete(record.chainId);
+        const path = `/h3relay/chain/${encodeURIComponent(record.chainId)}/segment/${index}/${action}`;
+        try {
+            return await this.request(path, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(body || {}),
+            });
+        } catch (error) {
+            this.actionError.set(record.chainId, error.message || "操作失败");
+            return null;
+        } finally {
+            this.details.delete(record.chainId);
+            await this.load();
+        }
+    }
+
+    async archive(record, flag) {
+        this.actionError.delete(record.chainId);
+        try {
+            await this.request(`/h3relay/chain/${encodeURIComponent(record.chainId)}/archive`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ archived: flag }),
+            });
+        } catch (error) {
+            this.actionError.set(record.chainId, error.message || "归档失败");
+        } finally {
+            this.folded.delete(record.chainId);
+            await this.load();
+        }
     }
 
     paint() {
@@ -525,6 +604,14 @@ class RelayPanel {
         clean.onclick = () => this.cleanFinished();
         clean.disabled = this.busy;
         bar.append(clean);
+        const archived = el("button", `h3r-btn${this.showArchived ? " on" : ""}`,
+            this.showArchived ? "含归档" : "隐藏归档");
+        archived.title = this.showArchived ? "点一下只看现行的记录" : "点一下把已归档的记录也列出来";
+        archived.onclick = () => {
+            this.showArchived = !this.showArchived;
+            this.load();
+        };
+        bar.append(archived);
         return bar;
     }
 
@@ -668,6 +755,24 @@ class RelayPanel {
         }
 
         if (!active) {
+            // A chain that stopped short can be picked up from the segment that failed,
+            // and a chain that finished can be put away. Both are the same record; only
+            // the files already produced decide whether re-running is worth offering.
+            if (record.needsReview || record.storageFailed) {
+                const stuck = el("span", "h3r-tag warn", "需人工确认");
+                stuck.title = "结果无法确定或状态没有写进磁盘，先到明细里核对再重跑";
+                actions.append(stuck);
+            } else if (state === "failed" || state === "stopped") {
+                const from = record.failedAt || record.segment || 1;
+                const again = el("button", "h3r-btn", "重跑本段");
+                again.title = `从第 ${from} 段重新生成；已经生成的视频和尾帧都保留`;
+                again.onclick = () => this.segment(record, from, "retry");
+                actions.append(again);
+            }
+            const put = el("button", "h3r-btn", record.archived ? "取消归档" : "归档");
+            put.title = "归档只隐藏记录，不删任何文件";
+            put.onclick = () => this.archive(record, !record.archived);
+            actions.append(put);
             this.buildDelete(record, actions);
         }
 
@@ -739,6 +844,7 @@ class RelayPanel {
             box.append(el("div", "h3r-hint", "这条记录没有分段"));
             return box;
         }
+        const idle = record.state !== "running" && record.state !== "queued";
         for (const seg of rows) {
             const row = el("div", "h3r-row");
             row.append(el("span", "h3r-idx", String(seg.index).padStart(2, "0")));
@@ -749,6 +855,56 @@ class RelayPanel {
             if (seg.video) cell.title = seg.video;
             else if (seg.note) cell.title = seg.note;
             row.append(cell);
+
+            // What is known about the file, in one short word. Anything other than a
+            // positive "valid" is shown as unknown, never as fine.
+            const status = (seg.integrity || {}).status;
+            if (status) {
+                const tag = el("span", `h3r-tag ${status === "valid" ? "good" : status === "invalid" ? "bad" : "warn"}`,
+                    status === "valid" ? "已校验" : status === "invalid" ? "文件异常" : "未确认");
+                tag.title = (seg.integrity || {}).reason || "";
+                row.append(tag);
+            }
+            if (seg.stale) {
+                const stale = el("span", "h3r-tag warn", "尾帧已变");
+                stale.title = "这一段完成后尾帧被换过，它的接续关系需要重新核对";
+                row.append(stale);
+            }
+            const tails = (seg.tailVersions || []).length;
+            if (tails > 1) {
+                const count = el("span", "h3r-tag", `尾帧 ${tails}`);
+                count.title = "这一段的尾帧保留了几个版本，换过的那几个都还在";
+                row.append(count);
+            }
+
+            if (idle && seg.state === "done") {
+                const verify = el("button", "h3r-mini", "校验");
+                verify.title = "检查这一段和它的尾帧文件是否还在、能不能读";
+                verify.onclick = () => this.segment(record, seg.index, "verify", { kind: "video" });
+                row.append(verify);
+                if (this.capabilities.includes("manualTail")) {
+                    const swap = el("button", "h3r-mini", "换尾帧");
+                    swap.title = "用输入目录里的一张图作为这一段的最后一帧";
+                    swap.onclick = async () => {
+                        const name = window.prompt("输入目录里的图片名（例如 my_frame.png）", "");
+                        if (!name) return;
+                        await this.segment(record, seg.index, "tail", { image: name.trim() });
+                    };
+                    row.append(swap);
+                }
+                if (seg.index < (record.of || 1)) {
+                    const cut = el("button", "h3r-mini", "重剪");
+                    cut.title = "从这一段的视频重新截一次尾帧，旧的版本保留";
+                    cut.onclick = () => this.segment(record, seg.index, "tail/reextract");
+                    row.append(cut);
+                }
+            }
+            if (idle && (seg.state === "failed" || seg.state === "stopped" || seg.state === "unknown")) {
+                const again = el("button", "h3r-mini", "重跑");
+                again.title = `从第 ${seg.index} 段重新生成`;
+                again.onclick = () => this.segment(record, seg.index, "retry");
+                row.append(again);
+            }
             box.append(row);
         }
         return box;
