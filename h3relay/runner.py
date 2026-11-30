@@ -210,6 +210,30 @@ def _absolute(item: dict) -> str:
                         item.get("subfolder") or "", item["filename"])
 
 
+def _tail_token(record: dict, seg: dict) -> str:
+    """What a segment's tail was before a long operation started.
+
+    Both ways of naming it are in here, because a segment can be pointed at a tail
+    without a version behind it: then the active id says nothing and the file name is
+    the only thing that changed.
+    """
+    return "%s|%s|%s" % (seg.get("activeTailVersionId") or "", seg.get("tailFile") or "",
+                         record.get("tail") or "")
+
+
+def _folders(root: str):
+    """The output folder and its immediate subfolders — where a saver may put files."""
+    yield root
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(root, name)
+        if os.path.isdir(path):
+            yield path
+
+
 async def submit(prompt: dict, prompt_id: str | None = None) -> str:
     """Hand one segment to ComfyUI's own queue, exactly as its /prompt route does.
 
@@ -591,8 +615,12 @@ class Runner:
         except Exception:
             outcome["unknown"] = True
         live = _live(prompt_id)
-        if live == ABSENT:
+        if live == ABSENT and not outcome.get("historyUnknown"):
             outcome["confirmed"] = True
+        elif live == ABSENT:
+            # Gone from the queue, unreadable in the history: it may have finished a
+            # second before the interrupt. Nothing is confirmed on half the evidence.
+            outcome["unknown"] = True
         elif live == UNKNOWN:
             outcome["unknown"] = True
         return outcome
@@ -914,6 +942,12 @@ class Runner:
             # Re-rendering would spend the same GPU minutes again and could overwrite a
             # result that is sitting on disk: recover the tail instead.
             return "extract"
+        if self._adopt_from_disk(record, seg):
+            # The video landed but the record was not written before the process died,
+            # so the record has no idea it exists. The filename is decided by the chain
+            # and the attempt, so it can be found without guessing: a produced segment
+            # must not be rendered a second time because its own bookkeeping lost a race.
+            return "extract"
         prompt_id = seg.get("promptId")
         if not prompt_id:
             return "submit"
@@ -934,6 +968,60 @@ class Runner:
         if int(seg.get("restartResubmits") or 0) >= MAX_RESTART_RESUBMITS:
             return "unknown"
         return "resubmit"
+
+    def _adopt_from_disk(self, record: dict, seg: dict) -> bool:
+        """Finds this segment's video by the name the chain gave it, and records it.
+
+        The last window in which a result could be lost: ComfyUI wrote the video, the
+        process died before the record was updated, and the restart sees a prompt id
+        whose history is gone. Resubmitting would spend the same minutes again and
+        write a second file; the only thing missing is a filename nobody wrote down,
+        and that name is `prefix` + attempt — which this side already knows.
+
+        Only one match counts. Two files under one prefix mean the situation is not the
+        simple one this is for, and guessing between them would pick the wrong video.
+        """
+        if seg.get("video"):
+            return bool(self._recorded_video(seg))
+        root = config.output_dir()
+        if not root or not os.path.isdir(root):
+            return False
+        prefix = graph.segment_prefix(record.get("numbering") or {}, seg.get("index") or 1,
+                                      seg.get("attemptId"))
+        if not prefix:
+            return False
+        matches = []
+        for folder in _folders(root):
+            try:
+                names = os.listdir(folder)
+            except OSError:
+                continue
+            for name in names:
+                if not name.lower().endswith(VIDEO_SUFFIXES) or not name.startswith(prefix):
+                    continue
+                path = os.path.join(folder, name)
+                if os.path.isfile(path) and os.path.getsize(path) > 0:
+                    matches.append((folder, name))
+        if len(matches) != 1:
+            return False
+        folder, name = matches[0]
+        relative = os.path.relpath(folder, root)
+        subfolder = "" if relative == "." else relative.replace("\\", "/")
+        seg["video"] = os.path.join(subfolder, name).replace("\\", "/")
+        seg["videoType"] = "output"
+        seg["videoSubfolder"] = subfolder
+        seg["videoName"] = name
+        seg["restartHaveVideo"] = True
+        seg["note"] = "the video was on disk after the restart; it was adopted, not re-run"
+        events.log(record.get("chainId"), "segment_video_adopted", segment=seg.get("index"),
+                   file=seg["video"])
+        try:
+            self.require(record)
+        except StorageUnavailable:
+            # Not fatal: the in-memory record still drives this run, and the next write
+            # is the one that matters for the tail.
+            pass
+        return True
 
     def _adopt(self, record: dict, seg: dict, prompt_id: str) -> bool:
         """Takes ownership of a freshly queued prompt. False when the chain gave up first.
@@ -1015,6 +1103,9 @@ class Runner:
     def _graph_for(self, record: dict, index: int, attempt: str | None = None) -> dict:
         plan = record.get("plan") or []
         step = plan[index - 1] if len(plan) >= index else {}
+        # How this segment continues from the one before it. A chain that predates the
+        # field, or says nothing, keeps the original rule: the previous last frame.
+        transition = graph.transition_of(step)
 
         # A caller that brought its own workflow already decided the model, the LoRA
         # stack and every advanced scalar. Rebuilding from the bundled template would
@@ -1037,13 +1128,19 @@ class Runner:
                             "starting picture" % graph.TAIL_PLACEHOLDER)
                     return graph.inject_tail(prepared, start)
                 return prepared
+            prepared = graph.apply_prefix(brought, prefix)
+            if transition != graph.TRANSITION_AUTO:
+                # Its opening picture is already in the graph the phone painted: a
+                # manually cut frame, or none at all. Nothing is swapped in here.
+                return prepared
             tail = record.get("tail")
             if not tail:
                 raise graph.PlanError("the previous segment produced no tail frame")
-            return graph.inject_tail(graph.apply_prefix(brought, prefix), tail)
+            return graph.inject_tail(prepared, tail)
 
-        start = step.get("startImage") if index == 1 else record.get("tail")
-        if index > 1 and not start:
+        start = step.get("startImage") if index == 1 else (
+            record.get("tail") if transition == graph.TRANSITION_AUTO else None)
+        if index > 1 and transition == graph.TRANSITION_AUTO and not start:
             raise graph.PlanError("the previous segment produced no tail frame")
         # Each segment keeps its own wording, size, steps, seed and pictures; the tail
         # is appended after that segment's own references, never in place of one.
@@ -1056,6 +1153,7 @@ class Runner:
             start,
             step.get("references") or [],
             index,
+            transition,
         )
 
     async def _wait(self, record: dict, seg: dict) -> str | None:
@@ -1078,9 +1176,19 @@ class Runner:
                     record["cancelState"] = None
                     return "success" if _status(entry) == "success" else "error"
                 live = _live(prompt_id)
-                if live == ABSENT:
+                if state == UNKNOWN and live == ABSENT:
+                    # The queue no longer has it, but the history cannot say whether it
+                    # finished first. "Cancelled" would be a guess with a video behind
+                    # it, so the answer waits for the same grace as any unreadable
+                    # window and then admits it does not know.
+                    unreadable_since = unreadable_since or time.monotonic()
+                    if time.monotonic() - unreadable_since > UNREADABLE_GRACE_SECONDS:
+                        record["cancelOutcome"] = {"promptId": prompt_id, "confirmed": False,
+                                                   "unknown": True}
+                        return "cancel_unconfirmed"
+                elif live == ABSENT:
                     return "cancelled"
-                if live == UNKNOWN or state == UNKNOWN:
+                elif live == UNKNOWN or state == UNKNOWN:
                     # Ask again; the queue may be restarting. Only give up after the
                     # same grace any other unreadable window gets.
                     unreadable_since = unreadable_since or time.monotonic()
@@ -1201,7 +1309,18 @@ class Runner:
         started = time.monotonic()
         seg["integrity"] = await asyncio.to_thread(integrity.check, absolute, "video")
         seg.setdefault("timings", {})["integrityMs"] = int((time.monotonic() - started) * 1000)
-        if index < record["segments"]:
+        if (seg["integrity"] or {}).get("status") == "invalid":
+            # A file the checker says cannot be decoded is not a segment that finished.
+            # Marking it done used to hand the next segment a tail cut from a broken
+            # video, which starts it from a corrupt frame and fails much later, in a
+            # place that says nothing about where the damage came from.
+            reason = (seg["integrity"] or {}).get("reason") or "the file cannot be read"
+            raise frame.FrameError("the segment's video is not readable: %s" % reason,
+                                   "integrity_invalid")
+        plan = record.get("plan") or []
+        following = plan[index] if len(plan) > index else {}
+        needs_tail = index < record["segments"] and graph.transition_of(following) == graph.TRANSITION_AUTO
+        if needs_tail:
             # Cutting the tail shells out to ffmpeg and can take minutes on a long
             # clip. Run off the event loop: this thread also serves every HTTP route,
             # and the phone polls it every two seconds.
@@ -1228,6 +1347,13 @@ class Runner:
                 (time.monotonic() - extract_began) * 1000)
             events.log(record["chainId"], "tail_extracted", segment=index,
                        version=version_id, file=version["file"])
+        elif index < record["segments"]:
+            # The next segment brings its own opening picture, so nothing will read a
+            # tail cut from this video. `record["tail"]` keeps the last one that was
+            # actually cut, for a later segment that does ask to continue.
+            seg["tailSkipped"] = graph.transition_of(following)
+            events.log(record["chainId"], "tail_skipped", segment=index,
+                       transition=seg["tailSkipped"])
         seg["state"] = SEG_DONE
         # It was re-run for a reason: whatever the old tail change made doubtful about
         # this segment is answered by the run that just finished.
@@ -1410,10 +1536,14 @@ class Runner:
                               seg.get("videoSubfolder") or "", seg.get("videoName") or "")
         if not os.path.isfile(source):
             source = os.path.join(config.output_dir(), seg["video"])
-        return {"ok": True, "source": source, "segment": index, "chainId": chain_id}
+        # Cutting a tail takes as long as ffmpeg needs, and the phone may meanwhile pick
+        # a different one by hand. The answer carries what the tail was before the cut,
+        # so committing cannot silently overwrite the newer choice.
+        return {"ok": True, "source": source, "segment": index, "chainId": chain_id,
+                "token": _tail_token(record, seg)}
 
     def commit_reextract(self, chain_id: str, index: int, source: str,
-                         result: dict) -> dict:
+                         result: dict, token: str | None = None) -> dict:
         """Stores an already-cut tail. Separate so the cutting can run off the loop."""
         record = self.get(chain_id)
         if not record:
@@ -1421,6 +1551,10 @@ class Runner:
         seg = self._segment(record, index)
         if seg is None:
             return {"ok": False, "reason": "bad_segment"}
+        if token is not None and token != _tail_token(record, seg):
+            return {"ok": False, "reason": "tail_changed",
+                    "message": "this segment's tail was changed while the frame was being "
+                               "cut; the newer one was kept"}
         version = tails.register(chain_id, seg, result["versionId"], "reextract",
                                  source_video=seg.get("video"),
                                  params={"atSeconds": result.get("atSeconds"),

@@ -70,6 +70,12 @@ def _persist_seq(value: int) -> None:
         pass
 
 
+def current_seq() -> int:
+    """The highest number handed out so far, including by a previous process."""
+    with _lock:
+        return _seq
+
+
 def next_seq() -> int:
     """Monotonic across restarts: what an event stream resumes from."""
     global _seq

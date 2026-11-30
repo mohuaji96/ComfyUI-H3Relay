@@ -46,6 +46,23 @@ CONDITION_INPUT_PREFIXES = ("ref_images.", "image", "start_image", "end_image", 
 # its own binding entry.
 MAX_REF_SLOTS = 9
 
+# How one segment continues from the one before it. The phone picks one per segment and
+# writes it into that segment's params; a chain that does not say is the original
+# behaviour — the previous segment's last frame.
+TRANSITION_AUTO = "auto_tail"
+TRANSITION_NONE = "no_tail"
+TRANSITION_MANUAL = "manual_video"
+TRANSITIONS = (TRANSITION_AUTO, TRANSITION_NONE, TRANSITION_MANUAL)
+
+
+def transition_of(step: dict) -> str:
+    """The continuation mode this segment asks for, defaulting to the original one."""
+    params = step.get("params") if isinstance(step, dict) else None
+    if not isinstance(params, dict):
+        return TRANSITION_AUTO
+    value = params.get("transition")
+    return value if value in TRANSITIONS else TRANSITION_AUTO
+
 
 class PlanError(ValueError):
     pass
@@ -179,11 +196,17 @@ def has_placeholder(body: dict) -> bool:
     )
 
 
-def precheck(body: dict, index: int, start_image: str | None = None) -> list[str]:
+def precheck(body: dict, index: int, start_image: str | None = None,
+             transition: str = TRANSITION_AUTO) -> list[str]:
     """Reasons this graph cannot be run as segment [index]; empty when it can.
 
     Checked when the chain is accepted rather than when the segment comes up: a graph
     that will be refused at segment five should not cost four segments first.
+
+    `transition` is how the caller says this segment continues from the previous one.
+    Only [TRANSITION_AUTO] hands the previous frame over at run time; the other two
+    carry their own opening picture (or none), so demanding a placeholder from them
+    refused a chain the phone had every right to build.
     """
     problems = []
     if not isinstance(body, dict) or not body:
@@ -236,9 +259,14 @@ def precheck(body: dict, index: int, start_image: str | None = None) -> list[str
     if len(marks) > 1:
         problems.append("%d %s slots: the previous frame is one picture, so exactly one "
                         "slot may carry it" % (len(marks), TAIL_PLACEHOLDER))
-    if index > 1 and not marks:
+    if index > 1 and transition == TRANSITION_AUTO and not marks:
         problems.append("segment %d has no %s slot in an image loader for the previous "
                         "tail frame" % (index, TAIL_PLACEHOLDER))
+    if index > 1 and transition != TRANSITION_AUTO and marks:
+        # The opposite of the rule above: a segment that asked not to continue from the
+        # previous frame must not carry a socket waiting to be filled with one.
+        problems.append("segment %d says %s but still carries %s"
+                        % (index, transition, TAIL_PLACEHOLDER))
     if index == 1 and marks and not start_image:
         # Nothing precedes the first segment, so a placeholder in it has nothing to be
         # filled from. Left alone it travelled to ComfyUI as a literal filename.
@@ -421,13 +449,16 @@ def apply_common(graph: dict, binding: dict, prompt: str, params: dict,
 
 
 def attach_start(graph: dict, binding: dict, filename: str, references=None,
-                 segment: int = 1) -> str:
+                 segment: int = 1, transition: str = TRANSITION_AUTO) -> str:
     """Point the opening picture at `filename`; returns a note about how it was attached.
 
     `frames` and `guide` templates own a single start loader, so the tail simply
     takes its place. `refs` templates describe the opening through reference
     sockets: the user's pictures keep their order and the tail is appended right
     after them, so `<Picture n>` means the same thing on every segment.
+
+    A segment that asked for `no_tail` or `manual_video` gets no tail appended: its
+    opening picture is whatever the caller put in its own reference list.
     """
     family = binding["family"]
 
@@ -450,7 +481,7 @@ def attach_start(graph: dict, binding: dict, filename: str, references=None,
         raise PlanError("the template has no reachable reference sockets")
 
     wanted = [item for item in (references or []) if item]
-    if segment > 1:
+    if segment > 1 and transition == TRANSITION_AUTO:
         # The rule the chain rests on: the tail is always the last picture.
         wanted = wanted + [filename]
 
@@ -486,7 +517,8 @@ def attach_start(graph: dict, binding: dict, filename: str, references=None,
     for node_id in loaders:
         if _unreferenced(graph, node_id):
             graph.pop(node_id, None)
-    return "references: %d + tail" % (len(wanted) - (1 if segment > 1 else 0))
+    tail = 1 if (segment > 1 and transition == TRANSITION_AUTO) else 0
+    return "references: %d + tail" % (len(wanted) - tail)
 
 
 def _unreferenced(graph: dict, node_id: str) -> bool:
@@ -529,10 +561,11 @@ def drop_reference_audio(graph: dict, binding: dict) -> None:
 
 
 def build(template_id: str, prompt: str, params: dict, seed, prefix: str,
-          start_image: str, references=None, segment: int = 1) -> dict:
+          start_image: str, references=None, segment: int = 1,
+          transition: str = TRANSITION_AUTO) -> dict:
     binding = templates.BINDINGS[template_id]
     graph = copy.deepcopy(templates.nodes(template_id))
-    attach_start(graph, binding, start_image, references, segment)
+    attach_start(graph, binding, start_image, references, segment, transition)
     drop_reference_audio(graph, binding)
     apply_common(graph, binding, prompt, params, seed, prefix)
     return graph

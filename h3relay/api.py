@@ -54,6 +54,9 @@ CAPABILITIES = (
     "projectCopy",
     "retryModes",
     "eventReplay",
+    # A segment may bring its own opening picture instead of continuing from the
+    # previous one, and the chain says which of the three it wants.
+    "transitionModes",
 )
 # Parameter ranges. A caller that sends 0 or a negative width used to reach ComfyUI and
 # fail there, after a queue slot had already been spent on it.
@@ -368,6 +371,10 @@ async def create_chain(request):
         body_graph = item.get("graph")
         if body_graph is not None and not isinstance(body_graph, dict):
             return _bad("bad_plan", "segment %d graph is not an object" % number)
+        transition = graph.transition_of(item)
+        if params.get("transition") is not None and params.get("transition") not in graph.TRANSITIONS:
+            return _bad("bad_plan", "segment %d params.transition must be one of %s"
+                        % (number, ", ".join(graph.TRANSITIONS)))
         for picture in ([] if body_graph else references):
             reason = graph.outside_input(picture)
             if reason:
@@ -375,7 +382,7 @@ async def create_chain(request):
         # A caller-built graph is checked here, at acceptance, not when its turn comes:
         # a graph that will be refused at segment five must not cost four segments first.
         if body_graph:
-            problems = graph.precheck(body_graph, number, start_image or None)
+            problems = graph.precheck(body_graph, number, start_image or None, transition)
             if problems:
                 return _bad("graph_broken", "segment %d: %s" % (number, "; ".join(problems)))
         steps.append({
@@ -469,7 +476,8 @@ async def create_chain(request):
         for position, step in enumerate(steps):
             if step.get("graph"):
                 continue
-            needs = len(step["references"]) + (1 if position > 0 else 0)
+            tail = 1 if position > 0 and graph.transition_of(step) == graph.TRANSITION_AUTO else 0
+            needs = len(step["references"]) + tail
             if needs > slots:
                 return _json({
                     "error": "too_many_references",
@@ -762,8 +770,10 @@ async def segment_tail(request):
     if not isinstance(image, str) or not image.strip():
         return _bad("bad_image", "image must be a file name inside the server's input folder")
     try:
-        outcome = runner.RUNNER.set_manual_tail(request.match_info.get("chain_id", ""),
-                                                _index_of(request), image.strip())
+        # The picture is copied and decoded before it is accepted, which is file work.
+        outcome = await asyncio.to_thread(
+            runner.RUNNER.set_manual_tail, request.match_info.get("chain_id", ""),
+            _index_of(request), image.strip())
     except runner.StorageUnavailable as error:
         return _json({"error": "storage_unavailable", "message": str(error)}, 503)
     if outcome.get("reason") == "unknown_chain":
@@ -790,9 +800,13 @@ async def segment_tail_reextract(request):
         return _json({"error": result.get("reason") or "frame_error",
                       "message": result.get("message") or "the tail frame could not be cut"}, 409)
     try:
-        outcome = runner.RUNNER.commit_reextract(chain_id, index, planned["source"], result)
+        outcome = runner.RUNNER.commit_reextract(chain_id, index, planned["source"], result,
+                                                 planned.get("token"))
     except runner.StorageUnavailable as error:
         return _json({"error": "storage_unavailable", "message": str(error)}, 503)
+    if not outcome.get("ok"):
+        return _json({"error": outcome.get("reason") or "refused",
+                      "message": outcome.get("message") or "the tail was not stored"}, 409)
     return _json(outcome["chain"])
 
 
@@ -823,8 +837,12 @@ async def segment_verify(request):
     kind = body.get("kind") or "video"
     if kind not in ("video", "tail"):
         return _bad("bad_kind", "kind must be video or tail")
-    outcome = runner.RUNNER.verify_segment(request.match_info.get("chain_id", ""),
-                                           _index_of(request), kind)
+    # Decoding a video to answer "is this readable" takes seconds on a long clip and
+    # minutes on a slow disk. Off the loop: every other route, including the phone's
+    # two-second poll, is served by the same one.
+    outcome = await asyncio.to_thread(
+        runner.RUNNER.verify_segment, request.match_info.get("chain_id", ""),
+        _index_of(request), kind)
     if outcome.get("reason") == "unknown_chain":
         return _json({"error": "unknown_chain"}, 404)
     if not outcome.get("ok"):
@@ -1108,7 +1126,12 @@ async def draft_update(request):
             if built is not None and not isinstance(built, dict):
                 return _bad("bad_plan", "segment %d graph is not an object" % position)
             if built:
-                problems = graph.precheck(built, position, step.get("startImage") or None)
+                wanted = (params.get("transition") if isinstance(params, dict) else None)
+                if wanted is not None and wanted not in graph.TRANSITIONS:
+                    return _bad("bad_plan", "segment %d params.transition must be one of %s"
+                                % (position, ", ".join(graph.TRANSITIONS)))
+                problems = graph.precheck(built, position, step.get("startImage") or None,
+                                          graph.transition_of(step))
                 if problems:
                     return _bad("graph_broken", "segment %d: %s" % (position, "; ".join(problems)))
             raw_references = step.get("references")
@@ -1166,6 +1189,13 @@ async def draft_update(request):
     return _json(store.summary(draft, with_segments=True))
 
 
+# Draft ids whose submission is already under way. Every route runs in one loop, so a
+# set checked and filled without awaiting is enough; two taps 200 ms apart used to read
+# the same draft, build two chains, and leave one of them running with nothing pointing
+# at it in the sidebar.
+_IN_FLIGHT_DRAFTS = set()
+
+
 async def draft_submit(request):
     """Turns a draft into a real chain and puts it in the queue.
 
@@ -1177,6 +1207,20 @@ async def draft_submit(request):
     if off:
         return off
     draft_id = request.match_info.get("draft_id", "")
+    if not draft_id or not projects._safe_name(draft_id):
+        return _json({"error": "unknown_draft"}, 404)
+    if draft_id in _IN_FLIGHT_DRAFTS:
+        return _json({"error": "draft_busy",
+                      "message": "this draft is already being submitted"}, 409)
+    # Claims before the first await, so the second request sees it.
+    _IN_FLIGHT_DRAFTS.add(draft_id)
+    try:
+        return await _draft_submit(request, draft_id)
+    finally:
+        _IN_FLIGHT_DRAFTS.discard(draft_id)
+
+
+async def _draft_submit(request, draft_id: str):
     draft = projects.get_draft(draft_id)
     if not draft:
         return _json({"error": "unknown_draft"}, 404)
@@ -1202,7 +1246,8 @@ async def draft_submit(request):
     for position, step in enumerate(plan, start=1):
         built = step.get("graph")
         if built:
-            problems = graph.precheck(built, position, step.get("startImage") or None)
+            problems = graph.precheck(built, position, step.get("startImage") or None,
+                                      graph.transition_of(step))
             if problems:
                 return _bad("graph_broken", "segment %d: %s" % (position, "; ".join(problems)))
         else:

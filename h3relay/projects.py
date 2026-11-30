@@ -179,7 +179,8 @@ def load(data: bytes) -> tuple[dict, list[str]]:
             # Checked on arrival, not when the segment's turn comes: a package that
             # would be refused at segment five should say so before it is saved.
             for problem in graph.precheck(step["graph"], position + 1,
-                                          step.get("startImage") or None):
+                                          step.get("startImage") or None,
+                                          graph.transition_of(step)):
                 issues.append("第 %d 段：%s" % (position + 1, problem))
     template_id = str(body.get("templateId") or "")
     if template_id and template_id not in templates.BINDINGS:

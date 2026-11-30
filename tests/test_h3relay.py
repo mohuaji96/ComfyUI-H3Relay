@@ -185,6 +185,29 @@ class GraphGateTests(Scratch):
         problems = graph.precheck(self.video("first.png"), 2)
         self.assertTrue(any("no h3relay_tail slot" in item for item in problems), problems)
 
+    def test_a_segment_that_starts_from_its_own_picture_needs_no_placeholder(self):
+        """no_tail and manual_video bring their own opening frame; a tail would be unused."""
+        with open(os.path.join(self.inp, "first.png"), "wb") as handle:
+            handle.write(b"x")
+        for mode in (graph.TRANSITION_NONE, graph.TRANSITION_MANUAL):
+            self.assertEqual(graph.precheck(self.video("first.png"), 2, "first.png", mode), [],
+                             mode)
+
+    def test_a_segment_that_starts_from_its_own_picture_refuses_a_placeholder(self):
+        """Leaving the placeholder in would fill the opener with the previous tail."""
+        for mode in (graph.TRANSITION_NONE, graph.TRANSITION_MANUAL):
+            problems = graph.precheck(self.video(), 2, None, mode)
+            self.assertTrue(any("still carries" in item for item in problems), (mode, problems))
+
+    def test_an_unknown_transition_is_read_as_the_old_behaviour(self):
+        """Chains written before the field existed must run exactly as they did."""
+        self.assertEqual(graph.transition_of({"params": {}}), graph.TRANSITION_AUTO)
+        self.assertEqual(graph.transition_of({}), graph.TRANSITION_AUTO)
+        self.assertEqual(graph.transition_of({"params": {"transition": "nonsense"}}),
+                         graph.TRANSITION_AUTO)
+        self.assertEqual(graph.transition_of({"params": {"transition": graph.TRANSITION_NONE}}),
+                         graph.TRANSITION_NONE)
+
     def test_inject_fills_only_loaders(self):
         body = self.video()
         body["3"] = {"class_type": "PrimitiveString", "inputs": {"value": "keep me"}}
@@ -338,17 +361,35 @@ class CancelTests(Scratch):
         self.assertIn("cancelOutcome", outcome)
 
     def test_confirmed_cancel_settles_immediately(self):
+        """Gone from the queue *and* absent from the history is the whole verdict."""
         case = self.case()
         record = store.save(self.record())
         case.records[record["chainId"]] = record
         record["state"] = store.RUNNING
         record["segs"][0].update({"state": runner.SEG_RUNNING, "promptId": "p1"})
         with mock.patch.object(runner, "_queue", FakeQueue), \
+                mock.patch.object(runner, "_history", lambda pid: (runner.ABSENT, None)), \
                 mock.patch.object(runner, "_live", lambda pid: runner.ABSENT):
             outcome = case.stop(record["chainId"], True)
         self.assertEqual(outcome["state"], store.STOPPED)
         self.assertFalse(outcome["cancelRequested"])
         self.assertEqual(outcome["segs"][0]["state"], runner.SEG_STOPPED)
+
+    def test_cancel_does_not_settle_when_the_history_cannot_be_read(self):
+        """The queue no longer holding it is not proof: it may have just succeeded."""
+        case = self.case()
+        record = store.save(self.record())
+        case.records[record["chainId"]] = record
+        record["state"] = store.RUNNING
+        record["segs"][0].update({"state": runner.SEG_RUNNING, "promptId": "p1"})
+        with mock.patch.object(runner, "_queue", FakeQueue), \
+                mock.patch.object(runner, "_history", lambda pid: (runner.UNKNOWN, None)), \
+                mock.patch.object(runner, "_live", lambda pid: runner.ABSENT):
+            outcome = case.stop(record["chainId"], True)
+        self.assertEqual(outcome["state"], store.RUNNING)
+        self.assertTrue(outcome["cancelRequested"])
+        self.assertTrue(outcome["cancelOutcome"]["unknown"])
+        self.assertFalse(outcome["cancelOutcome"]["confirmed"])
 
     def test_soft_stop_during_generation_waits_for_the_segment(self):
         case = self.case()
@@ -913,13 +954,42 @@ class StreamTests(Scratch):
         self.assertLess(rows[0]["seq"], rows[1]["seq"])
 
 
+    def test_an_empty_buffer_after_a_restart_asks_the_client_to_re_poll(self):
+        """Numbers were issued by the previous process; this one holds none of the rows.
+
+        Answering "complete" here is what makes a reconnecting phone show a chain that
+        stopped changing hours ago and never correct itself.
+        """
+        from h3relay import stream
+        with mock.patch.object(stream, "_recent", stream.deque(maxlen=stream.RECENT)), \
+                mock.patch.object(stream, "_last_seq", 0), \
+                mock.patch.object(stream.events, "current_seq", lambda: 40):
+            rows, complete = stream._missed(12)
+        self.assertEqual(rows, [])
+        self.assertFalse(complete)
+        with mock.patch.object(stream, "_recent", stream.deque(maxlen=stream.RECENT)), \
+                mock.patch.object(stream, "_last_seq", 0), \
+                mock.patch.object(stream.events, "current_seq", lambda: 40):
+            # A client that already saw the newest number is up to date, not behind.
+            rows, complete = stream._missed(40)
+        self.assertEqual(rows, [])
+        self.assertTrue(complete)
+
+    def test_last_seq_does_not_restart_at_zero(self):
+        from h3relay import stream
+        with mock.patch.object(stream, "_last_seq", 0), \
+                mock.patch.object(stream.events, "current_seq", lambda: 77):
+            self.assertEqual(stream.last_seq(), 77)
+
+
 class CapabilityTests(ApiTests):
     def test_info_lists_capabilities_and_schema(self):
         from h3relay import VERSION
         payload = self.api._info()
         self.assertEqual(payload["version"], VERSION)
         for name in ("segmentRetry", "tailReextract", "manualTail", "integrityCheck",
-                     "projectImportExport", "queuePriority", "eventStream"):
+                     "projectImportExport", "queuePriority", "eventStream",
+                     "transitionModes"):
             self.assertIn(name, payload["capabilities"])
         self.assertEqual(payload["schemaVersion"], store.SCHEMA_VERSION)
 
@@ -1103,6 +1173,73 @@ class RestartExtractTests(Scratch):
         loaded = case.get(record["chainId"])
         self.assertTrue(loaded["segs"][0].get("restartHaveVideo"))
         self.assertEqual(case._resolve_restart(loaded, loaded["segs"][0]), "extract")
+
+
+class AdoptFromDiskTests(Scratch):
+    """A video that landed without its record used to be rendered a second time."""
+
+    def test_the_file_the_chain_named_is_adopted(self):
+        case = self.case()
+        record = store.save(self.record(count=2))
+        case.records[record["chainId"]] = record
+        seg = record["segs"][0]
+        seg.update({"state": runner.SEG_QUEUED, "attemptId": "a001"})
+        prefix = graph.segment_prefix(record.get("numbering") or {}, 1, "a001")
+        name = prefix + "0001.mp4"
+        with open(os.path.join(self.out, name), "wb") as handle:
+            handle.write(b"v")
+        self.assertTrue(case._adopt_from_disk(record, seg))
+        self.assertEqual(seg["videoName"], name)
+        self.assertEqual(seg["videoSubfolder"], "")
+        self.assertEqual(seg["videoType"], "output")
+        self.assertTrue(seg["restartHaveVideo"])
+        self.assertEqual(case._resolve_restart(record, seg), "extract")
+
+    def test_two_files_under_one_prefix_are_not_chosen_between(self):
+        case = self.case()
+        record = store.save(self.record(count=2))
+        case.records[record["chainId"]] = record
+        seg = record["segs"][0]
+        seg.update({"state": runner.SEG_QUEUED, "attemptId": "a001"})
+        prefix = graph.segment_prefix(record.get("numbering") or {}, 1, "a001")
+        for name in (prefix + "0001.mp4", prefix + "0001_.mp4"):
+            with open(os.path.join(self.out, name), "wb") as handle:
+                handle.write(b"v")
+        self.assertFalse(case._adopt_from_disk(record, seg))
+        self.assertFalse(seg.get("video"))
+
+    def test_an_empty_file_is_not_a_result(self):
+        case = self.case()
+        record = store.save(self.record(count=2))
+        case.records[record["chainId"]] = record
+        seg = record["segs"][0]
+        seg.update({"state": runner.SEG_QUEUED, "attemptId": "a001"})
+        prefix = graph.segment_prefix(record.get("numbering") or {}, 1, "a001")
+        with open(os.path.join(self.out, prefix + "0001.mp4"), "wb"):
+            pass
+        self.assertFalse(case._adopt_from_disk(record, seg))
+
+
+class IntegrityGateTests(Scratch):
+    def test_an_unreadable_video_does_not_become_a_finished_segment(self):
+        """Marking it done hands the next segment a tail cut from a broken file."""
+        from h3relay import frame
+        case = self.case()
+        record = store.save(self.record(count=2))
+        case.records[record["chainId"]] = record
+        seg = record["segs"][0]
+        seg.update({"state": runner.SEG_RUNNING, "promptId": "p1"})
+        with open(os.path.join(self.out, "one.mp4"), "wb") as handle:
+            handle.write(b"v")
+        entry = {"status": {"status_str": "success"},
+                 "outputs": {"9": {"gifs": [{"filename": "one.mp4", "subfolder": "",
+                                             "type": "output"}]}}}
+        with mock.patch.object(runner, "_history", lambda pid: (runner.FOUND, entry)), \
+                mock.patch.object(runner.integrity, "check",
+                                  lambda path, kind: {"status": "invalid", "reason": "no moov"}):
+            with self.assertRaises(frame.FrameError):
+                asyncio.run(case._finish_segment(record, seg, 1))
+        self.assertNotEqual(seg["state"], runner.SEG_DONE)
 
 
 class PriorityTests(Scratch):

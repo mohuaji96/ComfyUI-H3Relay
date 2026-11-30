@@ -59,7 +59,13 @@ def publish(event: str, **fields) -> None:
 
 
 def last_seq() -> int:
-    return _last_seq
+    """The newest number a client could have seen.
+
+    Not `_last_seq` alone: that counter starts at zero in every new process, so a
+    `reset` sent just after a restart carried a number smaller than the one the client
+    was already holding, which reads as "nothing new" rather than "re-poll".
+    """
+    return max(_last_seq, events.current_seq())
 
 
 def subscribers() -> int:
@@ -70,8 +76,15 @@ def _missed(after: int) -> tuple[list, bool]:
     """Rows newer than `after`, and whether they are all still in the buffer."""
     if after < 0:
         return [], True
-    if not _recent:
+    known = last_seq()
+    if after >= known:
+        # Nothing has happened since the client left. It is up to date, not missing.
         return [], True
+    if not _recent:
+        # Numbers were issued (some before this process started) but the rows are not
+        # held here, so the gap cannot be filled. An empty buffer used to answer
+        # "complete", which told a reconnecting client there was nothing to see.
+        return [], False
     oldest = _recent[0]["seq"]
     if after + 1 < oldest:
         # The gap is wider than what is kept: say so instead of pretending.
