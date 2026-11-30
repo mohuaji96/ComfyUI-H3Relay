@@ -3,12 +3,19 @@
 Every write lands on a cell the binding declares. Nothing is searched for at run
 time and nothing is invented: the phone decided the wording, the size and the
 seeds; this module only puts them where the template keeps them.
+
+A caller-built graph is checked before a chain is accepted, not when its segment
+comes up. The two things that used to slip through were a tail placeholder parked
+on a socket nothing reads (so the segment silently started from the template's
+sample picture) and a graph whose only saver wrote a still image (so the chain
+waited for a video that was never going to appear).
 """
 
 import copy
+import os
 import re
 
-from . import templates
+from . import config, templates
 
 SAFE_PREFIX = re.compile(r"[\\/:*?\"<>|\s]+")
 
@@ -16,6 +23,18 @@ SAFE_PREFIX = re.compile(r"[\\/:*?\"<>|\s]+")
 # graph. It cannot name a socket — that is the caller's template, not ours — so it
 # writes this string in the image slot and the real filename is swapped in at run time.
 TAIL_PLACEHOLDER = "h3relay_tail"
+
+# Loaders whose `image` input is a filename. A placeholder anywhere else is a string
+# in a text box, not a picture, and filling it in would do nothing.
+IMAGE_LOADERS = ("LoadImage", "LoadImageOutput")
+
+# Savers the engine can actually read a video back from: `runner.VIDEO_SUFFIXES`
+# decides which file it picks, and a still image is not one of them.
+VIDEO_OUTPUTS = ("VHS_VideoCombine", "SaveVideo", "SaveWebM")
+
+# The most reference pictures any H3 core takes; used only when a template is missing
+# its own binding entry.
+MAX_REF_SLOTS = 9
 
 
 class PlanError(ValueError):
@@ -31,6 +50,27 @@ def output_nodes(body: dict) -> list[dict]:
         inputs = node.get("inputs")
         if isinstance(inputs, dict) and "filename_prefix" in inputs:
             found.append(node)
+    return found
+
+
+def _video_outputs(body: dict) -> list[dict]:
+    return [
+        node for node in output_nodes(body)
+        if str(node.get("class_type") or "").split("//")[0] in VIDEO_OUTPUTS
+    ]
+
+
+def _image_slots(body: dict) -> list[tuple[str, str, dict]]:
+    """(node id, input name, node) for every image-loader socket in the graph."""
+    found = []
+    for node_id, node in body.items():
+        if not isinstance(node, dict):
+            continue
+        if str(node.get("class_type") or "") not in IMAGE_LOADERS:
+            continue
+        inputs = node.get("inputs")
+        if isinstance(inputs, dict) and "image" in inputs:
+            found.append((str(node_id), "image", node))
     return found
 
 
@@ -68,17 +108,69 @@ def precheck(body: dict, index: int) -> list[str]:
             return problems
     if not output_nodes(body):
         problems.append("no node writes a file, so the segment would produce nothing")
-    if index > 1:
-        slots = [
-            node["inputs"].get(key)
-            for node in body.values()
-            if isinstance(node, dict) and isinstance(node.get("inputs"), dict)
-            for key in node["inputs"]
-        ]
-        if TAIL_PLACEHOLDER not in slots:
-            problems.append("segment %d has no %s slot for the previous tail frame"
-                            % (index, TAIL_PLACEHOLDER))
+        return problems
+    if not _video_outputs(body):
+        savers = ", ".join(sorted({str(node.get("class_type")) for node in output_nodes(body)}))
+        problems.append("no video output: this chain needs one of %s, and the graph only has %s"
+                        % (" / ".join(VIDEO_OUTPUTS), savers or "nothing"))
+        return problems
+
+    marks = [
+        (node_id, key)
+        for node_id, key, _ in _image_slots(body)
+        for value in (body[node_id]["inputs"].get(key),)
+        if value == TAIL_PLACEHOLDER
+    ]
+    stray = [
+        (node_id, key)
+        for node_id, node in body.items()
+        if isinstance(node, dict) and isinstance(node.get("inputs"), dict)
+        for key, value in node["inputs"].items()
+        if value == TAIL_PLACEHOLDER and (str(node_id), key) not in marks
+    ]
+    if stray:
+        where = ", ".join("%s.%s" % pair for pair in stray[:3])
+        problems.append("%s only works in the image input of %s; found it in %s"
+                        % (TAIL_PLACEHOLDER, " / ".join(IMAGE_LOADERS), where))
+    if len(marks) > 1:
+        problems.append("%d %s slots: the previous frame is one picture, so exactly one "
+                        "slot may carry it" % (len(marks), TAIL_PLACEHOLDER))
+    if index > 1 and not marks:
+        problems.append("segment %d has no %s slot in an image loader for the previous "
+                        "tail frame" % (index, TAIL_PLACEHOLDER))
+
+    for node_id, key, node in _image_slots(body):
+        value = node["inputs"].get(key)
+        if not isinstance(value, str) or value == TAIL_PLACEHOLDER:
+            continue
+        reason = outside_input(value)
+        if reason:
+            problems.append("%s.%s: %s" % (node_id, key, reason))
+            break
     return problems
+
+
+def outside_input(name: str) -> str | None:
+    """Why `name` cannot be read from the server's input folder, or None when it can."""
+    folder = config.input_dir()
+    if not folder:
+        return "the server's input folder is not known"
+    if not isinstance(name, str) or not name:
+        return "the picture name is empty"
+    if "\x00" in name:
+        return "the picture name contains a null byte"
+    candidate = name.replace("\\", "/")
+    if os.path.isabs(candidate) or candidate.startswith("/") or re.match(r"^[A-Za-z]:", candidate):
+        return "%s is an absolute path; pictures are named relative to the input folder" % name
+    root = os.path.realpath(folder)
+    target = os.path.realpath(os.path.join(root, candidate))
+    if target != root and not target.startswith(root + os.sep):
+        return "%s points outside the input folder" % name
+    if not os.path.isfile(target):
+        if os.path.isdir(target):
+            return "%s is a folder, not a picture" % name
+        return "%s is not in the server's input folder" % name
+    return None
 
 
 def inject_tail(body: dict, filename: str) -> dict:
@@ -92,7 +184,7 @@ def inject_tail(body: dict, filename: str) -> dict:
     graph = copy.deepcopy(body)
     filled = 0
     for node in graph.values():
-        if not isinstance(node, dict):
+        if not isinstance(node, dict) or str(node.get("class_type") or "") not in IMAGE_LOADERS:
             continue
         inputs = node.get("inputs")
         if not isinstance(inputs, dict):
@@ -102,8 +194,8 @@ def inject_tail(body: dict, filename: str) -> dict:
                 inputs[key] = filename
                 filled += 1
     if not filled:
-        raise PlanError("the graph has no %s placeholder for the previous tail frame"
-                        % TAIL_PLACEHOLDER)
+        raise PlanError("the graph has no %s placeholder in an image loader for the "
+                        "previous tail frame" % TAIL_PLACEHOLDER)
     return graph
 
 

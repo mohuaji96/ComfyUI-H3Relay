@@ -16,6 +16,7 @@ import { api } from "../../scripts/api.js";
 const TAB_ID = "h3relay_chains";
 const ICON_CLASS = "h3r-tab-icon";
 const POLL_MS = 2000;
+const IDLE_POLL_MS = 15000;
 const REQUEST_TIMEOUT_MS = 6000;
 
 const STATE_TEXT = {
@@ -30,10 +31,14 @@ const STATE_TEXT = {
 
 const SEG_TEXT = {
     pending: "等待",
+    submitting: "提交中",
+    queued: "排队",
     running: "生成中",
+    extracting: "取尾帧",
     done: "完成",
     failed: "失败",
     stopped: "已停止",
+    unknown: "状态不明",
 };
 
 const STATE_RANK = { running: 0, queued: 1, paused: 2, failed: 3, done: 4, stopped: 5, unknown: 6 };
@@ -174,7 +179,10 @@ const CSS = `
     background: rgba(128,128,128,.28);
 }
 .h3r-seg.done { background: #4caf7d; }
-.h3r-seg.running { background: #d8a13a; animation: h3r-pulse 1.1s ease-in-out infinite; }
+.h3r-seg.running,
+.h3r-seg.submitting,
+.h3r-seg.extracting { background: #d8a13a; animation: h3r-pulse 1.1s ease-in-out infinite; }
+.h3r-seg.queued { background: #6b5a34; }
 .h3r-seg.failed { background: #d9534f; }
 .h3r-seg.stopped { background: #7a7a7a; }
 @keyframes h3r-pulse { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
@@ -255,19 +263,14 @@ function shortName(record) {
 }
 
 /** Segment durations that actually finished, in ms — the basis for the remaining-time guess. */
-function finishedDurations(record) {
+function finishedDurations(rows) {
     const out = [];
-    for (const seg of record.segments || []) {
+    for (const seg of rows || []) {
         if (seg.state === "done" && seg.startedAt && seg.finishedAt && seg.finishedAt > seg.startedAt) {
             out.push(seg.finishedAt - seg.startedAt);
         }
     }
     return out;
-}
-
-function currentSegment(record) {
-    const index = record.segment || 1;
-    return (record.segments || []).find((seg) => seg.index === index) || null;
 }
 
 class RelayPanel {
@@ -278,8 +281,11 @@ class RelayPanel {
         this.info = null;
         this.chains = [];
         this.failure = "";
+        this.actionError = new Map();
         this.folded = new Set();
+        this.details = new Map();
         this.pendingStop = new Map();
+        this.pendingDelete = new Map();
         this.onVisibility = () => {
             if (document.visibilityState === "visible") this.load();
         };
@@ -297,16 +303,35 @@ class RelayPanel {
         this.root?.remove();
     }
 
+    /**
+     * Polling follows the work. While a chain is queued or generating the panel asks
+     * every two seconds, because that is the only time the numbers move; with nothing
+     * running it drops to one look every fifteen seconds instead of waking the server
+     * a thousand times an hour for an idle list.
+     */
+    hasActive() {
+        return this.chains.some((record) =>
+            record.state === "queued" || record.state === "running" || record.state === "paused"
+            || record.cancelRequested);
+    }
+
     start() {
         this.stop();
         this.load();
-        this.timer = setInterval(() => {
-            if (document.visibilityState === "visible" && !this.busy) this.load();
-        }, POLL_MS);
+        this.tick();
+    }
+
+    tick() {
+        this.stop();
+        const delay = this.hasActive() ? POLL_MS : IDLE_POLL_MS;
+        this.timer = setTimeout(async () => {
+            if (document.visibilityState === "visible" && !this.busy) await this.load();
+            this.tick();
+        }, delay);
     }
 
     stop() {
-        if (this.timer) clearInterval(this.timer);
+        if (this.timer) clearTimeout(this.timer);
         this.timer = null;
     }
 
@@ -340,6 +365,7 @@ class RelayPanel {
             this.info = info;
             this.chains = list.chains || [];
             this.failure = "";
+            this.pruneDetails();
         } catch (error) {
             this.failure = error.name === "AbortError" ? "服务器没有响应" : (error.message || "读取失败");
         }
@@ -347,8 +373,41 @@ class RelayPanel {
         this.paint();
     }
 
+    /** A cached detail belongs to one version of the record; a newer one is fetched again. */
+    pruneDetails() {
+        for (const [chainId, cached] of [...this.details]) {
+            const record = this.chains.find((item) => item.chainId === chainId);
+            if (!record) {
+                this.details.delete(chainId);
+                continue;
+            }
+            if (cached.updatedAt && record.updatedAt && cached.updatedAt !== record.updatedAt) {
+                this.details.delete(chainId);
+            }
+        }
+    }
+
+    /**
+     * The list route carries no segment rows — fifty chains of them would be megabytes
+     * for a progress bar. They are read when a card is opened, and only then.
+     */
+    async loadDetail(chainId) {
+        const cached = this.details.get(chainId);
+        if (cached?.segments || cached?.loading) return;
+        this.details.set(chainId, { loading: true });
+        this.paint();
+        try {
+            const body = await this.request(`/h3relay/chain/${encodeURIComponent(chainId)}`);
+            this.details.set(chainId, { segments: body.segments || [], updatedAt: body.updatedAt });
+        } catch (error) {
+            this.details.set(chainId, { error: error.name === "AbortError" ? "服务器没有响应" : (error.message || "读取失败") });
+        }
+        this.paint();
+    }
+
     async control(chainId, action, cancelCurrent) {
         const body = action === "stop" ? JSON.stringify({ cancelCurrent: !!cancelCurrent }) : "{}";
+        this.actionError.delete(chainId);
         try {
             await this.request(`/h3relay/chain/${encodeURIComponent(chainId)}/${action}`, {
                 method: "POST",
@@ -356,11 +415,61 @@ class RelayPanel {
                 body,
             });
         } catch (error) {
-            this.failure = error.message || "操作失败";
+            // An operation failure is not a connection failure: the panel is talking to
+            // the server perfectly well, it is this one chain that refused. Showing it
+            // beside the chain keeps the connection dot honest.
+            this.actionError.set(chainId, error.message || "操作失败");
         } finally {
             this.pendingStop.delete(chainId);
             await this.load();
         }
+    }
+
+    async remove(chainId, outputs) {
+        this.actionError.delete(chainId);
+        try {
+            await this.request(`/h3relay/chain/${encodeURIComponent(chainId)}?outputs=${outputs ? 1 : 0}`, {
+                method: "DELETE",
+            });
+            this.folded.delete(chainId);
+            this.details.delete(chainId);
+        } catch (error) {
+            this.actionError.set(chainId, error.message || "删除失败");
+        } finally {
+            this.pendingDelete.delete(chainId);
+            await this.load();
+        }
+    }
+
+    /** Clears what is already over, one record at a time; nothing running is touched. */
+    async cleanFinished() {
+        const over = this.chains.filter((record) =>
+            record.state === "done" || record.state === "failed" || record.state === "stopped");
+        if (!over.length) {
+            this.failure = "";
+            this.notice = "没有可清理的记录";
+            this.paint();
+            return;
+        }
+        this.notice = `正在清理 ${over.length} 条…`;
+        this.paint();
+        let gone = 0;
+        for (const record of over) {
+            try {
+                await this.request(`/h3relay/chain/${encodeURIComponent(record.chainId)}?outputs=0`, { method: "DELETE" });
+                this.folded.delete(record.chainId);
+                this.details.delete(record.chainId);
+                gone += 1;
+            } catch (error) {
+                this.actionError.set(record.chainId, error.message || "删除失败");
+            }
+        }
+        this.notice = `已清理 ${gone} 条记录，视频都还在`;
+        await this.load();
+        setTimeout(() => {
+            this.notice = "";
+            this.paint();
+        }, 4000);
     }
 
     paint() {
@@ -369,6 +478,18 @@ class RelayPanel {
         this.root.append(this.buildBar());
         if (this.failure) {
             const line = el("div", "h3r-err", this.failure);
+            this.root.append(line);
+        }
+        if (this.notice) {
+            this.root.append(el("div", "h3r-hint", this.notice));
+        }
+        const broken = this.info?.unreadable || [];
+        if (broken.length) {
+            // A record that cannot be read is kept, and said out loud: a history that
+            // quietly shrank would be worse than one that explains itself.
+            const line = el("div", "h3r-err",
+                `${broken.length} 条记录读不出来（文件已保留）：${broken.map((item) => item.chainId).join("、")}`);
+            line.title = broken.map((item) => `${item.chainId}: ${item.problem}`).join("\n");
             this.root.append(line);
         }
         if (!this.chains.length && !this.failure) {
@@ -399,6 +520,11 @@ class RelayPanel {
         refresh.onclick = () => this.load();
         refresh.disabled = this.busy;
         bar.append(refresh);
+        const clean = el("button", "h3r-btn", "清理");
+        clean.title = "删除已完成、失败、已停止的记录；视频不受影响";
+        clean.onclick = () => this.cleanFinished();
+        clean.disabled = this.busy;
+        bar.append(clean);
         return bar;
     }
 
@@ -410,15 +536,30 @@ class RelayPanel {
         top.append(el("span", "h3r-name", shortName(record)));
         const tpl = TEMPLATE_TEXT[record.templateId];
         if (tpl) top.append(el("span", "h3r-tpl", tpl));
-        // A pause cannot cut a segment in half — it stops the next one. Until this
-        // segment's video is in, say so instead of claiming the card is idle.
-        const pendingPause = state === "running" && !!record.pauseRequested;
-        const pill = el("span", `h3r-pill ${pendingPause ? "paused" : state}`,
-            pendingPause ? "即将暂停" : (STATE_TEXT[state] || state));
+
+        // Four different things the phone can be told, and they are not the same:
+        // a pause or a stop asked for mid-segment, an interruption the queue has not
+        // confirmed yet, and a segment nobody can account for.
+        let pillText = STATE_TEXT[state] || state;
+        let pillState = state;
+        if (record.needsReview) {
+            pillText = "需人工确认";
+            pillState = "failed";
+        } else if (record.cancelRequested) {
+            pillText = "正在停止";
+            pillState = "stopped";
+        } else if (state === "running" && record.pauseRequested) {
+            pillText = "即将暂停";
+            pillState = "paused";
+        } else if (state === "running" && record.stopRequested) {
+            pillText = "本段结束后停止";
+            pillState = "stopped";
+        }
+        const pill = el("span", `h3r-pill ${pillState}`, pillText);
         top.append(pill);
         card.append(top);
 
-        const total = record.of || (record.segments || []).length || 1;
+        const total = record.of || 1;
         const done = record.done || 0;
         const track = el("div", "h3r-track");
         const fill = el("div", "h3r-fill");
@@ -427,9 +568,13 @@ class RelayPanel {
         card.append(track);
 
         const dots = el("div", "h3r-dots");
-        for (const seg of record.segments || []) {
-            const dot = el("div", `h3r-seg ${seg.state || "pending"}`);
-            dot.title = `第 ${seg.index} 段 · ${SEG_TEXT[seg.state] || seg.state || "等待"}`;
+        const cached = this.details.get(record.chainId);
+        const rows = cached?.segments || null;
+        for (let index = 1; index <= total; index += 1) {
+            const seg = rows ? rows.find((item) => item.index === index) : null;
+            const segState = seg?.state || (index <= done ? "done" : "pending");
+            const dot = el("div", `h3r-seg ${segState}`);
+            dot.title = `第 ${index} 段 · ${SEG_TEXT[segState] || segState}`;
             dots.append(dot);
         }
         card.append(dots);
@@ -446,12 +591,12 @@ class RelayPanel {
             line.append(el("span", null, `共 ${clock(record.updatedAt - record.startedAt)}`));
         }
         if (state === "running") {
-            const seg = currentSegment(record);
+            const seg = rows ? rows.find((item) => item.index === (record.segment || 1)) : null;
             if (seg?.startedAt) {
                 line.append(el("span", null, "·"));
                 line.append(el("span", null, `本段 ${clock(now - seg.startedAt)}`));
             }
-            const durations = finishedDurations(record);
+            const durations = finishedDurations(rows);
             const left = total - done;
             if (durations.length && left > 0) {
                 const avg = durations.reduce((a, b) => a + b, 0) / durations.length;
@@ -462,14 +607,18 @@ class RelayPanel {
         card.append(line);
 
         if (record.error) {
-            const why = el("div", "h3r-err", record.error);
+            // What the user can act on first; the raw reason stays in the tooltip.
+            const text = record.storageFailed ? "状态保存失败，任务已进入保护状态" : record.error;
+            const why = el("div", "h3r-err", text);
             why.title = record.error;
             card.append(why);
         }
+        const refused = this.actionError.get(record.chainId);
+        if (refused) card.append(el("div", "h3r-err", refused));
 
         const actions = el("div", "h3r-actions");
         const active = state === "queued" || state === "running" || state === "paused";
-        if (pendingPause) {
+        if (record.pauseRequested && state === "running") {
             const withdraw = el("button", "h3r-btn", "继续");
             withdraw.onclick = () => this.control(record.chainId, "resume");
             actions.append(withdraw);
@@ -482,43 +631,115 @@ class RelayPanel {
             resume.onclick = () => this.control(record.chainId, "resume");
             actions.append(resume);
         }
+
         if (active) {
+            // Two stops, because they are two different promises. The soft one keeps the
+            // segment already generating and drops the rest; the hard one throws it away.
             const armed = this.pendingStop.get(record.chainId);
-            const stop = el("button", "h3r-btn danger", armed ? "确认停止" : "停止");
-            stop.onclick = () => {
-                if (this.pendingStop.get(record.chainId)) {
-                    this.control(record.chainId, "stop", true);
-                    return;
-                }
-                this.pendingStop.set(record.chainId, Date.now());
-                stop.textContent = "确认停止";
+            if (!armed) {
+                const soft = el("button", "h3r-btn danger", "停止");
+                soft.title = "本段生成完就停，已经画出来的都留着";
+                soft.onclick = () => this.control(record.chainId, "stop", false);
+                actions.append(soft);
+                const hard = el("button", "h3r-btn danger", "立即停止");
+                hard.title = "现在中断，本段已经生成的部分会丢弃";
+                hard.onclick = () => {
+                    this.pendingStop.set(record.chainId, Date.now());
+                    this.paint();
+                };
+                actions.append(hard);
+            } else {
+                const confirm = el("button", "h3r-btn danger", "确认中断");
+                confirm.onclick = () => this.control(record.chainId, "stop", true);
+                actions.append(confirm);
+                const back = el("button", "h3r-btn", "取消");
+                back.onclick = () => {
+                    this.pendingStop.delete(record.chainId);
+                    this.paint();
+                };
+                actions.append(back);
                 setTimeout(() => {
                     if (this.pendingStop.get(record.chainId)) {
                         this.pendingStop.delete(record.chainId);
-                        stop.textContent = "停止";
+                        this.paint();
                     }
-                }, 4000);
-            };
-            actions.append(stop);
+                }, 5000);
+            }
+        }
+
+        if (!active) {
+            this.buildDelete(record, actions);
         }
 
         const folded = this.folded.has(record.chainId);
         const fold = el("button", "h3r-btn", folded ? "明细 ▸" : "明细 ▾");
         fold.onclick = () => {
-            if (this.folded.has(record.chainId)) this.folded.delete(record.chainId);
-            else this.folded.add(record.chainId);
+            if (this.folded.has(record.chainId)) {
+                this.folded.delete(record.chainId);
+                this.paint();
+                return;
+            }
+            this.folded.add(record.chainId);
             this.paint();
+            this.loadDetail(record.chainId);
         };
         actions.append(fold);
         card.append(actions);
 
-        if (folded) card.append(this.buildDetail(record));
+        if (folded) card.append(this.buildDetail(record, cached));
         return card;
     }
 
-    buildDetail(record) {
+    /** Deleting is two steps: the record alone, or the record and its own videos. */
+    buildDelete(record, actions) {
+        const armed = this.pendingDelete.get(record.chainId);
+        if (!armed) {
+            const remove = el("button", "h3r-btn", "删除");
+            remove.title = "删除这条记录；视频文件保留";
+            remove.onclick = () => {
+                this.pendingDelete.set(record.chainId, Date.now());
+                this.paint();
+                setTimeout(() => {
+                    if (this.pendingDelete.get(record.chainId)) {
+                        this.pendingDelete.delete(record.chainId);
+                        this.paint();
+                    }
+                }, 5000);
+            };
+            actions.append(remove);
+            return;
+        }
+        const recordOnly = el("button", "h3r-btn danger", "删记录");
+        recordOnly.onclick = () => this.remove(record.chainId, false);
+        actions.append(recordOnly);
+        const withFiles = el("button", "h3r-btn danger", "连视频一起删");
+        withFiles.title = "同时删除这条链自己的视频，其它文件不动";
+        withFiles.onclick = () => this.remove(record.chainId, true);
+        actions.append(withFiles);
+        const back = el("button", "h3r-btn", "取消");
+        back.onclick = () => {
+            this.pendingDelete.delete(record.chainId);
+            this.paint();
+        };
+        actions.append(back);
+    }
+
+    buildDetail(record, cached) {
         const box = el("div", "h3r-detail");
-        for (const seg of record.segments || []) {
+        if (!cached || cached.loading) {
+            box.append(el("div", "h3r-hint", "读取分段…"));
+            return box;
+        }
+        if (cached.error) {
+            box.append(el("div", "h3r-err", cached.error));
+            return box;
+        }
+        const rows = cached.segments || [];
+        if (!rows.length) {
+            box.append(el("div", "h3r-hint", "这条记录没有分段"));
+            return box;
+        }
+        for (const seg of rows) {
             const row = el("div", "h3r-row");
             row.append(el("span", "h3r-idx", String(seg.index).padStart(2, "0")));
             row.append(el("span", "h3r-st", SEG_TEXT[seg.state] || seg.state || "等待"));
@@ -538,6 +759,14 @@ class RelayPanel {
         const free = this.info?.diskFreeBytes;
         if (Number.isFinite(free)) {
             foot.append(el("span", null, `磁盘剩余 ${(free / 1024 ** 3).toFixed(1)} GB`));
+        }
+        const records = this.info?.recordsBytes;
+        if (Number.isFinite(records)) {
+            foot.append(el("span", null, "·"));
+            const size = records >= 1024 * 1024
+                ? `${(records / 1024 ** 2).toFixed(1)} MB`
+                : `${Math.max(0, Math.round(records / 1024))} KB`;
+            foot.append(el("span", null, `记录占用 ${size}`));
         }
         if (this.info?.busy) {
             foot.append(el("span", null, "·"));

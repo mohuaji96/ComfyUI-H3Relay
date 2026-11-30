@@ -114,10 +114,16 @@ def check_numbering() -> None:
 
 
 def check_no_deletion() -> None:
-    """The plugin must not be able to remove a file: that promise is in the design."""
+    """Nothing removes a file except the two doors the user opens himself.
+
+    A chain's record and its videos are the only copy of what happened; the plugin may
+    not clear either on its own. `store.delete` is the record door, `Runner.forget` the
+    single place a video can go, and both only run from a `DELETE` the user asked for.
+    """
     banned = re.compile(r"\bos\.remove\b|\bos\.unlink\b|\bshutil\.rmtree\b|\bos\.rmdir\b")
+    allowed = {"store.py": ("def delete(", 1), "runner.py": ("def forget(", 1)}
     for root, _dirs, files in os.walk(PLUGIN):
-        if "tools" in root:
+        if "tools" in root or "tests" in root:
             continue
         for name in files:
             if not name.endswith(".py"):
@@ -125,8 +131,15 @@ def check_no_deletion() -> None:
             path = os.path.join(root, name)
             with open(path, "r", encoding="utf-8") as handle:
                 text = handle.read()
-            match = banned.search(text)
-            expect(match is None, "deletion call in %s: %s" % (name, match.group(0) if match else ""))
+            matches = banned.findall(text)
+            if not matches:
+                continue
+            if name not in allowed:
+                expect(False, "deletion call in %s: %s" % (name, matches[0]))
+                continue
+            door, count = allowed[name]
+            expect(len(matches) == count and door in text,
+                   "%s has %d deletion calls but no single %r door" % (name, len(matches), door))
 
 
 def check_panel() -> None:
@@ -139,6 +152,8 @@ def check_panel() -> None:
     panel_path = os.path.join(PLUGIN, "web", "h3relay_panel.js")
     icon_path = os.path.join(PLUGIN, "web", "icons", "relay.svg")
     expect(os.path.isfile(panel_path), "web/h3relay_panel.js is missing")
+    expect(os.path.isfile(os.path.join(PLUGIN, "tests", "test_h3relay.py")),
+           "tests/test_h3relay.py is missing")
     expect(os.path.isfile(icon_path), "web/icons/relay.svg is missing")
     if not os.path.isfile(panel_path):
         return
@@ -267,6 +282,13 @@ def check_routes() -> None:
 
             return decorate
 
+        def delete(self, path):
+            def decorate(handler):
+                self.paths.append(("DELETE", path))
+                return handler
+
+            return decorate
+
     instance = type("Instance", (), {"routes": FakeRoutes()})()
     server = types.ModuleType("server")
     server.PromptServer = type("PromptServer", (), {"instance": instance})
@@ -278,7 +300,9 @@ def check_routes() -> None:
     mounted = instance.routes.paths
     for method, path in mounted:
         print("  %-4s %s" % (method, path))
-    expect(len(mounted) == 7, "expected 7 routes, got %d" % len(mounted))
+    expect(len(mounted) == 9, "expected 9 routes, got %d" % len(mounted))
+    expect(("DELETE", "/h3relay/chain/{chain_id}") in mounted, "no route deletes a chain")
+    expect(("GET", "/h3relay/health") in mounted, "no health route")
     expect(not any("panel" in path for _method, path in mounted),
            "a sidebar-only route survived; there is one surface now")
     payload = api._info()
@@ -488,3 +512,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

@@ -5,6 +5,11 @@ fade or encoder padding — and keeps stepping back (250 / 450 / 700 ms) while t
 frame reads as black. The result is scaled so its long edge is at most 1280 px.
 Both numbers are part of the contract: if the two sides ever disagree, the same
 chain produces a different opening frame depending on who ran it.
+
+Everything that can go wrong with the external tools comes back as a [FrameError]
+carrying a short `code`. The engine records that code and stops the chain: a
+`TimeoutExpired` escaping from here used to leave the chain grinding at
+"extracting" forever, retrying a tool that will never answer.
 """
 
 import os
@@ -16,16 +21,38 @@ MAX_EDGE = 1280
 BLACK_AVERAGE = 12.0
 SAMPLE = 16
 
+# How long a single ffmpeg call may take. Probing a clip and cutting one frame are
+# both cheap; anything near these numbers means the tool is wedged.
+PROBE_TIMEOUT = 120
+GRAB_TIMEOUT = 300
+
 
 class FrameError(RuntimeError):
-    pass
+    """A tail frame could not be produced, with a short machine-readable `code`."""
+
+    def __init__(self, message: str, code: str = "frame_error"):
+        super().__init__(message)
+        self.code = code
 
 
 def ffmpeg() -> str:
     found = shutil.which("ffmpeg")
     if not found:
-        raise FrameError("ffmpeg was not found on PATH")
+        raise FrameError("ffmpeg was not found on PATH", "ffmpeg_missing")
     return found
+
+
+def _run(command: list[str], timeout: int, stage: str, text: bool = True):
+    """subprocess.run, with every failure mode turned into a FrameError."""
+    try:
+        result = subprocess.run(command, capture_output=True, text=text, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise FrameError("%s timed out after %d s" % (stage, timeout), "ffmpeg_timeout")
+    except FileNotFoundError:
+        raise FrameError("%s could not start: the tool is missing" % stage, "ffmpeg_missing")
+    except OSError as error:
+        raise FrameError("%s could not start: %s" % (stage, type(error).__name__), "ffmpeg_io")
+    return result
 
 
 def duration_seconds(path: str) -> float:
@@ -33,18 +60,16 @@ def duration_seconds(path: str) -> float:
     binary = ffmpeg()
     probe = shutil.which("ffprobe")
     if probe:
-        result = subprocess.run(
-            [probe, "-v", "error", "-show_entries", "format=duration",
-             "-of", "default=noprint_wrappers=1:nokey=1", path],
-            capture_output=True, text=True, timeout=120,
-        )
+        result = _run([probe, "-v", "error", "-show_entries", "format=duration",
+                       "-of", "default=noprint_wrappers=1:nokey=1", path],
+                      PROBE_TIMEOUT, "reading the clip's duration")
         try:
-            value = float(result.stdout.strip())
+            value = float((result.stdout or "").strip())
             if value > 0:
                 return value
         except ValueError:
             pass
-    result = subprocess.run([binary, "-i", path], capture_output=True, text=True, timeout=120)
+    result = _run([binary, "-i", path], PROBE_TIMEOUT, "reading the clip's duration")
     for line in (result.stderr or "").splitlines():
         if "Duration:" not in line:
             continue
@@ -54,7 +79,7 @@ def duration_seconds(path: str) -> float:
             return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
         except ValueError:
             continue
-    raise FrameError("could not read the clip's duration")
+    raise FrameError("could not read the clip's duration", "duration_unreadable")
 
 
 def _grab(path: str, position: float, out: str, extra: list[str] | None = None) -> bool:
@@ -65,7 +90,7 @@ def _grab(path: str, position: float, out: str, extra: list[str] | None = None) 
     if extra:
         command += extra
     command += ["-y", out]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=300)
+    result = _run(command, GRAB_TIMEOUT, "cutting a frame")
     return result.returncode == 0 and os.path.exists(out)
 
 
@@ -77,7 +102,7 @@ def _average_brightness(path: str) -> float:
         "-frames:v", "1", "-vf", "scale=%d:%d,format=gray" % (SAMPLE, SAMPLE),
         "-f", "rawvideo", "-",
     ]
-    result = subprocess.run(command, capture_output=True, timeout=120)
+    result = _run(command, PROBE_TIMEOUT, "measuring the frame's brightness", text=False)
     data = result.stdout or b""
     if not data:
         return -1.0
@@ -87,8 +112,8 @@ def _average_brightness(path: str) -> float:
 def _scratch() -> str:
     """One reusable probe file inside the plugin's own folder.
 
-    The plugin never deletes anything, so the sample frame is overwritten in place
-    instead of removed: no scratch files accumulate beside a chain's output.
+    The plugin never deletes anything on its own, so the sample frame is overwritten
+    in place instead of removed: no scratch files accumulate beside a chain's output.
     """
     from . import config
 
@@ -98,7 +123,7 @@ def _scratch() -> str:
 def extract_tail(video: str, out_png: str, backoffs=BACKOFF_MS, max_edge: int = MAX_EDGE) -> dict:
     """Write the tail frame to `out_png`; returns where it landed and how it was chosen."""
     if not os.path.isfile(video):
-        raise FrameError("the segment's video is gone: %s" % video)
+        raise FrameError("the segment's video is gone: %s" % video, "video_missing")
     length = duration_seconds(video)
     work = _scratch()
     chosen = None
@@ -114,8 +139,8 @@ def extract_tail(video: str, out_png: str, backoffs=BACKOFF_MS, max_edge: int = 
         if average >= BLACK_AVERAGE:
             break
     if chosen is None:
-        raise FrameError("no readable frame at the end of the clip")
+        raise FrameError("no readable frame at the end of the clip", "no_frame")
     scale = "scale='min(%d,iw)':'min(%d,ih)':force_original_aspect_ratio=decrease" % (max_edge, max_edge)
     if not _grab(video, chosen, out_png, ["-vf", scale]):
-        raise FrameError("could not write the tail frame")
+        raise FrameError("could not write the tail frame", "tail_write_failed")
     return {"path": out_png, "atSeconds": round(chosen, 3), "brightness": round(average, 1), "duration": round(length, 3)}
