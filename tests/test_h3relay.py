@@ -129,8 +129,10 @@ class StoreTests(Scratch):
         short = store.summary(record)
         self.assertNotIn("segments", short)
         self.assertEqual(short["of"], 2)
-        for key in ("cancelRequested", "needsReview", "pauseRequested", "stopRequested", "schemaVersion"):
+        for key in ("cancelRequested", "needsReview", "pauseRequested", "stopRequested", "schemaVersion", "promptId"):
             self.assertIn(key, short)
+        record["segs"][0]["promptId"] = "p123"
+        self.assertEqual(store.summary(record)["promptId"], "p123")
         full = store.summary(record, with_segments=True)
         self.assertEqual(len(full["segments"]), 2)
 

@@ -386,6 +386,7 @@ def summary(record: dict, with_segments: bool = False) -> dict:
         "of": record.get("segments"),
         "done": done,
         "stage": _stage(record),
+        "promptId": _current_prompt(record),
         # A pause asked for while a segment is still generating: the chain keeps
         # running until that segment's video is in, then stops by itself.
         "pauseRequested": bool(record.get("pauseRequested")),
@@ -444,4 +445,12 @@ def _stage(record: dict) -> str | None:
     for seg in record.get("segs") or []:
         if seg.get("index") == current:
             return seg.get("state")
+    return None
+
+
+def _current_prompt(record: dict) -> str | None:
+    current = record.get("currentSegment") or 1
+    for seg in record.get("segs") or []:
+        if seg.get("index") == current:
+            return seg.get("promptId")
     return None

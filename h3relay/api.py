@@ -57,6 +57,9 @@ CAPABILITIES = (
     # A segment may bring its own opening picture instead of continuing from the
     # previous one, and the chain says which of the three it wants.
     "transitionModes",
+    # Summary carries the current promptId so the client can map live websocket events
+    # (progress, preview) back to the chain.
+    "promptIdInSummary",
 )
 # Parameter ranges. A caller that sends 0 or a negative width used to reach ComfyUI and
 # fail there, after a queue slot had already been spent on it.

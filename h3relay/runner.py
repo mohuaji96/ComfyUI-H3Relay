@@ -1645,6 +1645,8 @@ class Runner:
             # tell a written frame from one that went missing, so it is not told 0.
             "sizeKnown": known,
         }
+        if item.get("promptId"):
+            row["promptId"] = item["promptId"]
         return row
 
     def results(self, chain_id: str) -> dict | None:
@@ -1659,6 +1661,7 @@ class Runner:
                     "filename": seg.get("videoName") or os.path.basename(video),
                     "subfolder": seg.get("videoSubfolder") or os.path.dirname(video),
                     "type": seg.get("videoType") or "output",
+                    "promptId": seg.get("promptId"),
                 }))
             # Every version of this segment's tail, newest first, with the one later
             # segments actually start from marked. An older version still resolves:
