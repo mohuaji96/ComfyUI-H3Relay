@@ -18,6 +18,9 @@ const ICON_CLASS = "h3r-tab-icon";
 const POLL_MS = 2000;
 const IDLE_POLL_MS = 15000;
 const REQUEST_TIMEOUT_MS = 6000;
+// How many reads in a row may miss before the bar admits something is wrong. One miss
+// is the loop being busy with a segment, not a broken connection.
+const STREAK_BAD = 2;
 
 const STATE_TEXT = {
     queued: "排队中",
@@ -204,6 +207,16 @@ const CSS = `
     -webkit-box-orient: vertical;
     overflow: hidden;
 }
+.h3r-warn {
+    color: #d8a13a;
+    font-size: 11px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 4;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
 .h3r-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .h3r-fold {
     display: flex; align-items: center; gap: 4px;
@@ -281,6 +294,30 @@ function clock(ms) {
     return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
+/** Why a read failed, in the terms the user can act on. */
+function describeReadError(error) {
+    if (error && error.name === "AbortError") {
+        // Ran out of time. Not the same as a refused connection: this one usually
+        // clears itself, so it must not read like a fault.
+        return `读取超时，${Math.round(REQUEST_TIMEOUT_MS / 1000)} 秒内没有回应`;
+    }
+    if (error && error.status) {
+        // The request layer falls back to "HTTP 500" as the message; repeating that
+        // after "服务器报错 500" says the number twice and nothing else.
+        const detail = error.message && !/^HTTP \d+$/.test(error.message) ? `：${error.message}` : "";
+        return `服务器报错 ${error.status}${detail}`;
+    }
+    return `连不上服务器：${(error && error.message) || "原因不明"}`;
+}
+
+/** Wall-clock time of a timestamp, for saying how old the list on screen is. */
+function stamp(ms) {
+    if (!Number.isFinite(ms) || ms <= 0) return "";
+    const at = new Date(ms);
+    const pad = (v) => String(v).padStart(2, "0");
+    return `${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`;
+}
+
 function shortName(record) {
     const prefix = record.prefix || "";
     if (prefix) return prefix;
@@ -306,6 +343,12 @@ class RelayPanel {
         this.info = null;
         this.chains = [];
         this.failure = "";
+        // One missed poll is not a broken connection: the server answers these two
+        // routes on ComfyUI's own loop, and a generation can hold it for a few seconds.
+        // The streak decides whether the bar turns amber or red.
+        this.streak = 0;
+        // When the last read actually succeeded, so a stale list can say how stale it is.
+        this.lastOkAt = 0;
         this.actionError = new Map();
         this.folded = new Set();
         this.details = new Map();
@@ -397,9 +440,14 @@ class RelayPanel {
             this.capabilities = Array.isArray(info.capabilities) ? info.capabilities : [];
             this.chains = list.chains || [];
             this.failure = "";
+            this.streak = 0;
+            this.lastOkAt = Date.now();
             this.pruneDetails();
         } catch (error) {
-            this.failure = error.name === "AbortError" ? "服务器没有响应" : (error.message || "读取失败");
+            // The last good answer stays on screen: blanking the panel over a missed
+            // poll would look exactly like every chain having disappeared.
+            this.streak += 1;
+            this.failure = describeReadError(error);
         }
         this.busy = false;
         this.paint();
@@ -432,7 +480,7 @@ class RelayPanel {
             const body = await this.request(`/h3relay/chain/${encodeURIComponent(chainId)}`);
             this.details.set(chainId, { segments: body.segments || [], updatedAt: body.updatedAt });
         } catch (error) {
-            this.details.set(chainId, { error: error.name === "AbortError" ? "服务器没有响应" : (error.message || "读取失败") });
+            this.details.set(chainId, { error: describeReadError(error) });
         }
         this.paint();
     }
@@ -599,8 +647,15 @@ class RelayPanel {
         this.root.replaceChildren();
         this.root.append(this.buildBar());
         if (this.failure) {
-            const line = el("div", "h3r-err", this.failure);
-            this.root.append(line);
+            // Amber while it is still just one missed read, red once it keeps missing.
+            const severe = this.streak >= STREAK_BAD;
+            this.root.append(el("div", severe ? "h3r-err" : "h3r-warn", this.failure));
+            const stale = stamp(this.lastOkAt);
+            if (stale && this.chains.length) {
+                // Whatever is below is the last list that arrived, not the live one —
+                // say so, or a frozen "生成中" reads as a chain that got stuck.
+                this.root.append(el("div", "h3r-hint", `下面是 ${stale} 读到的列表，连拍仍在服务器上继续`));
+            }
         }
         if (this.notice) {
             this.root.append(el("div", "h3r-hint", this.notice));
@@ -631,10 +686,15 @@ class RelayPanel {
 
     buildBar() {
         const bar = el("div", "h3r-bar");
-        const ok = !this.failure && this.info;
-        const dot = el("div", "h3r-dot " + (ok ? "ok" : "bad"));
-        bar.append(dot);
-        const label = this.failure ? "连接异常" : ok ? "已连接" : "读取中";
+        // Three states, because two were wrong: a single missed read used to turn this
+        // red and say the connection was broken while a segment was still generating.
+        const state = !this.failure
+            ? (this.info ? "ok" : "")
+            : (this.streak >= STREAK_BAD ? "bad" : "warn");
+        bar.append(el("div", "h3r-dot " + state));
+        const label = state === "ok" ? "已连接"
+            : state === "bad" ? "连接异常"
+                : state === "warn" ? "读取不稳" : "读取中";
         bar.append(el("span", "h3r-hint", label));
         bar.append(el("div", "h3r-grow"));
         if (this.info?.version) bar.append(el("span", "h3r-hint", `插件 ${this.info.version}`));

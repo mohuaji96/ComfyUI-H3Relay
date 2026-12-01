@@ -55,6 +55,9 @@ class Scratch(unittest.TestCase):
         ]
         for patch in self.patches:
             patch.start()
+        # The footer numbers are cached for a few seconds; a fresh folder must not
+        # inherit the previous test's answer.
+        store.invalidate()
 
     def tearDown(self) -> None:
         for patch in reversed(self.patches):
@@ -123,6 +126,38 @@ class StoreTests(Scratch):
         self.assertFalse(os.path.exists(os.path.join(self.folder, "one.json")))
         self.assertTrue(os.path.exists(os.path.join(self.folder, "two.json")))
         self.assertFalse(store.delete("one"))
+
+    def test_problems_and_usage_are_not_rescanned_on_every_poll(self):
+        # The sidebar asks /h3relay/info every two seconds, and that route carries both
+        # of these. Uncounted, each poll walked the folder twice, per file stat included,
+        # on the same loop that writes the segments.
+        store.save(self.record("one"))
+        with mock.patch.object(store, "scan_safe", wraps=store.scan_safe) as scanned:
+            for _ in range(3):
+                store.problems()
+        self.assertEqual(scanned.call_count, 1, "problems() rescans on every call")
+
+    def test_a_delete_is_visible_before_the_cache_expires(self):
+        path = os.path.join(self.folder, "broken.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("{not json")
+        self.assertTrue(store.problems())
+        self.assertTrue(store.delete("broken"))
+        self.assertEqual(store.problems(), [], "a deleted record is still listed")
+
+    def test_saved_bytes_show_up_and_leave_with_the_record(self):
+        store.save(self.record("one"))
+        self.assertGreater(store.usage_bytes(), 0)
+        store.delete("one")
+        self.assertEqual(store.usage_bytes(), 0, "a deleted record still counts")
+
+    def test_the_cache_does_not_outlive_its_window(self):
+        self.assertEqual(store.problems(), [])
+        with open(os.path.join(self.folder, "late.json"), "w", encoding="utf-8") as handle:
+            handle.write("{not json")
+        self.assertEqual(store.problems(), [], "inside the window the old answer is kept")
+        with mock.patch.object(store, "CACHE_SECONDS", 0):
+            self.assertTrue(store.problems(), "the cache never expires")
 
     def test_summary_shape(self):
         record = store.save(self.record())

@@ -49,6 +49,32 @@ SCHEMA = "schema"
 
 BACKUP_DIR = ".backup"
 
+# The sidebar polls /h3relay/info every couple of seconds, and that route carries both
+# of these. Each one walks the chains folder (and the backup folder), so uncached the
+# poll turned into two full directory scans plus a stat per file every tick — competing
+# for the same loop that is writing the segments. A few seconds of staleness is
+# invisible on a footer number and a list of unreadable files.
+CACHE_SECONDS = 3.0
+_cache: dict[tuple, tuple[float, object]] = {}
+
+
+def _cached(name: str, produce):
+    # Keyed by the folder as well as the name: if CHAINS_PATH is ever pointed somewhere
+    # else, the previous folder's numbers must not answer for this one.
+    key = (name, config.CHAINS_PATH)
+    now = time.monotonic()
+    hit = _cache.get(key)
+    if hit is not None and now - hit[0] < CACHE_SECONDS:
+        return hit[1]
+    value = produce()
+    _cache[key] = (now, value)
+    return value
+
+
+def invalidate() -> None:
+    """Anything that writes the folder calls this, so a delete is never masked."""
+    _cache.clear()
+
 
 class StoreUnavailable(OSError):
     """The chains folder itself could not be listed. Not the same as "no chains"."""
@@ -111,6 +137,7 @@ def save(record: dict) -> dict:
             os.close(folder)
     except (AttributeError, OSError):
         pass  # Windows cannot fsync a directory; the file sync above is all there is.
+    invalidate()
     return record
 
 
@@ -228,6 +255,7 @@ def backup(chain_id: str) -> str | None:
             LOGGER.error("chain %s: the backup copy is a different size", chain_id)
             return None
         json.loads(payload.decode("utf-8"))
+        invalidate()
         return target
     except (OSError, ValueError) as error:
         LOGGER.warning("could not back up chain %s: %s", chain_id, type(error).__name__)
@@ -274,13 +302,17 @@ def scan_safe() -> tuple[list[tuple[str, dict | None, str | None]], str | None]:
         return [], str(error)
 
 
-def problems() -> list[dict]:
-    """Records that exist on disk but cannot be used, with the reason."""
+def _problems() -> list[dict]:
     out = []
     for chain_id, record, problem in scan_safe()[0]:
         if record is None and problem:
             out.append({"chainId": chain_id, "problem": problem})
     return out
+
+
+def problems() -> list[dict]:
+    """Records that exist on disk but cannot be used, with the reason."""
+    return [dict(item) for item in _cached("problems", _problems)]
 
 
 def delete(chain_id: str) -> bool:
@@ -303,11 +335,13 @@ def delete(chain_id: str) -> bool:
             os.close(folder)
     except (AttributeError, OSError):
         pass
+    # Cleared here rather than left to expire: a delete the footer still counts, or an
+    # unreadable file still listed after it was removed, looks like the delete failed.
+    invalidate()
     return True
 
 
-def usage_bytes() -> int:
-    """What the records and their backups take, for the sidebar footer."""
+def _usage_bytes() -> int:
     total = 0
     for folder in (config.CHAINS_PATH, os.path.join(config.CHAINS_PATH, BACKUP_DIR)):
         try:
@@ -320,6 +354,11 @@ def usage_bytes() -> int:
             except OSError:
                 continue
     return total
+
+
+def usage_bytes() -> int:
+    """What the records and their backups take, for the sidebar footer."""
+    return int(_cached("usage", _usage_bytes))
 
 
 def new_record(chain_id: str, template_id: str, template_hash: str, plan: list[dict],

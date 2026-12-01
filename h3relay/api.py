@@ -60,6 +60,10 @@ CAPABILITIES = (
     # Summary carries the current promptId so the client can map live websocket events
     # (progress, preview) back to the chain.
     "promptIdInSummary",
+    # /h3relay/info no longer walks the chains folder on every poll, so a footer number
+    # may lag a few seconds behind a delete. Anything that deletes and then reads it
+    # back in the same breath should know that.
+    "cachedUsage",
 )
 # Parameter ranges. A caller that sends 0 or a negative width used to reach ComfyUI and
 # fail there, after a queue slot had already been spent on it.
