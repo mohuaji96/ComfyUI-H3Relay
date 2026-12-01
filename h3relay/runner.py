@@ -169,7 +169,30 @@ def _status(entry: dict) -> str:
         return "error"
     if status.get("status_str") == "success" or status.get("completed"):
         return "success"
-    return "error"
+    # Neither field: an entry that says nothing is not an entry that failed. Callers
+    # treat "unknown" as something a person has to look at, which is the honest answer.
+    return "unknown"
+
+
+INTERRUPTED_MESSAGE = "execution_interrupted"
+
+
+def _interrupted(entry: dict) -> bool:
+    """True when ComfyUI filed this entry because someone interrupted the prompt.
+
+    An interrupted prompt lands in the history as a plain failure (`status_str` is
+    "error"), with one extra message that names the interruption. Reading only the
+    string labelled a stop the user asked for as a segment that broke, and the phone
+    then showed 「失败」 for a button that had worked.
+    """
+    status = entry.get("status") or {}
+    for message in status.get("messages") or []:
+        try:
+            if message and message[0] == INTERRUPTED_MESSAGE:
+                return True
+        except (TypeError, IndexError, KeyError):
+            continue
+    return False
 
 
 def _collect_files(value, found) -> None:
@@ -680,12 +703,23 @@ class Runner:
                 record["cancelState"] = None
                 seg = self._current_segment(record)
                 if seg is not None:
-                    if _status(entry) == "success":
+                    verdict = _status(entry)
+                    if verdict == "success":
                         # The video is there; nothing more will be submitted, so the chain
                         # ends as stopped but keeps what it produced — registered, not
                         # orphaned, which is what "stopped" used to mean here.
-                        self._adopt_video(record, seg, entry)
+                        # _settle_stop adopts it, so it is not done twice here.
                         self._settle_stop(record, "stopped by the phone")
+                    elif _interrupted(entry):
+                        # Our own interrupt, which ComfyUI files as a failure. Stopping is
+                        # what was asked for; _settle_stop keeps any video that made it to
+                        # disk before the interrupt landed.
+                        self._settle_stop(record, "stopped by the phone")
+                    elif verdict == "unknown":
+                        # Nothing in the entry settles it. Neither stopped nor failed.
+                        self._review(record, seg,
+                                     "the stop could not be settled: the history entry "
+                                     "says nothing about this segment")
                     else:
                         self._fail(record, seg, self._error_text(seg))
                 else:
@@ -1095,6 +1129,15 @@ class Runner:
             # started keeps "pending": calling it stopped made "was it ever run?" a
             # question the record could no longer answer.
             if seg.get("state") in SEG_IN_FLIGHT:
+                # A segment that wrote its video before the interrupt is a result, not a
+                # casualty. Relabelling it "stopped" left the file on disk with nothing
+                # pointing at it, and the phone could never show that take again.
+                prompt_id = seg.get("promptId")
+                if prompt_id:
+                    state, entry = _history(prompt_id)
+                    if state == FOUND and self._adopt_video(record, seg, entry):
+                        seg["state"] = SEG_DONE
+                        continue
                 seg["state"] = SEG_STOPPED
         events.log(record.get("chainId"), "chain_stopped",
                    segment=record.get("currentSegment"), reason=reason)
@@ -1174,7 +1217,21 @@ class Runner:
                 if state == FOUND:
                     record["cancelRequested"] = False
                     record["cancelState"] = None
-                    return "success" if _status(entry) == "success" else "error"
+                    verdict = _status(entry)
+                    if verdict == "success":
+                        return "success"
+                    if _interrupted(entry):
+                        # ComfyUI files an interrupted prompt as an error. This one was
+                        # interrupted because the phone asked, so the segment was not
+                        # what went wrong. Keep whatever it had already written: a video
+                        # that reached the disk before the interrupt is still a result.
+                        if self._adopt_video(record, seg, entry):
+                            seg["state"] = SEG_DONE
+                        return "cancelled"
+                    if verdict == "unknown":
+                        # The entry settles nothing. Not a failure, and not confirmed.
+                        return "cancel_unconfirmed"
+                    return "error"
                 live = _live(prompt_id)
                 if state == UNKNOWN and live == ABSENT:
                     # The queue no longer has it, but the history cannot say whether it
@@ -1210,7 +1267,14 @@ class Runner:
 
             state, entry = _history(prompt_id)
             if state == FOUND:
-                return "success" if _status(entry) == "success" else "error"
+                verdict = _status(entry)
+                if verdict == "success":
+                    return "success"
+                if verdict == "unknown" and not _interrupted(entry):
+                    # Nothing in the entry says what happened. An entry that answers
+                    # nothing must not be reported as a broken segment.
+                    return "unreadable"
+                return "error"
             live = _live(prompt_id)
             if state == UNKNOWN or live == UNKNOWN:
                 # Neither "running" nor "lost": hold the missing timer, and give up only

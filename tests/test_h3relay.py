@@ -736,6 +736,61 @@ class CancelHonestyTests(WaitTests):
                             [runner.UNKNOWN, runner.UNKNOWN])
         self.assertEqual(outcome, "cancel_unconfirmed")
 
+    def test_an_interrupt_we_asked_for_is_not_a_failed_segment(self):
+        """ComfyUI files an interrupted prompt as an error. Stopping is not failing."""
+        case = self.case()
+        record = self.record()
+        record["state"] = store.RUNNING
+        record["cancelRequested"] = True
+        record["segs"][0]["promptId"] = "p1"
+        record["segs"][0]["state"] = runner.SEG_RUNNING
+        entry = {"status": {"status_str": "error", "completed": False,
+                            "messages": [["execution_interrupted", {"prompt_id": "p1"}]]}}
+        outcome = self.wait(case, record, [(runner.FOUND, entry)], [])
+        self.assertEqual(outcome, "cancelled")
+        self.assertFalse(record["cancelRequested"])
+        self.assertEqual(record["segs"][0]["state"], runner.SEG_RUNNING,
+                         "the segment was relabelled without keeping the video")
+
+    def test_a_video_written_before_the_interrupt_is_kept(self):
+        case = self.case()
+        record = self.record()
+        record["state"] = store.RUNNING
+        record["cancelRequested"] = True
+        record["segs"][0]["promptId"] = "p1"
+        entry = {"status": {"status_str": "error", "completed": False,
+                            "messages": [["execution_interrupted", {"prompt_id": "p1"}]]},
+                 "outputs": {"9": {"gifs": [{"filename": "h3_seq_01.mp4",
+                                             "subfolder": "", "type": "output"}]}}}
+        outcome = self.wait(case, record, [(runner.FOUND, entry)], [])
+        self.assertEqual(outcome, "cancelled")
+        self.assertEqual(record["segs"][0]["videoName"], "h3_seq_01.mp4")
+        self.assertEqual(record["segs"][0]["state"], runner.SEG_DONE)
+
+    def test_an_entry_that_says_nothing_is_not_a_failure(self):
+        case = self.case()
+        record = self.record()
+        record["state"] = store.RUNNING
+        record["segs"][0]["promptId"] = "p1"
+        outcome = self.wait(case, record, [(runner.FOUND, {"status": {}})], [])
+        self.assertEqual(outcome, "unreadable")
+
+    def test_a_settled_stop_keeps_the_video_that_landed_first(self):
+        case = self.case()
+        record = store.save(self.record(count=1))
+        case.records[record["chainId"]] = record
+        record["state"] = store.RUNNING
+        record["segs"][0].update({"state": runner.SEG_RUNNING, "promptId": "p1"})
+        entry = {"status": {"status_str": "error",
+                            "messages": [["execution_interrupted", {"prompt_id": "p1"}]]},
+                 "outputs": {"9": {"gifs": [{"filename": "h3_seq_01.mp4",
+                                             "subfolder": "", "type": "output"}]}}}
+        with mock.patch.object(runner, "_history", lambda pid: (runner.FOUND, entry)):
+            case._settle_stop(record, "stopped by the phone")
+        self.assertEqual(record["state"], store.STOPPED)
+        self.assertEqual(record["segs"][0]["state"], runner.SEG_DONE)
+        self.assertEqual(record["segs"][0]["videoName"], "h3_seq_01.mp4")
+
 
 class StoreRobustnessTests(Scratch):
     def test_text_schema_version_is_isolated_to_its_file(self):
@@ -1189,7 +1244,9 @@ class CancelAfterFinishTests(Scratch):
             case._reconcile_cancels()
         self.assertEqual(adopted, [1])
         self.assertEqual(record["state"], store.STOPPED)
-        self.assertEqual(record["segs"][0]["state"], runner.SEG_STOPPED)
+        # The video came first, so the segment that produced it is a result, not a
+        # casualty of the stop.
+        self.assertEqual(record["segs"][0]["state"], runner.SEG_DONE)
 
 
 class RestartExtractTests(Scratch):
