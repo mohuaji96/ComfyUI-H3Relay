@@ -17,7 +17,12 @@ const TAB_ID = "h3relay_chains";
 const ICON_CLASS = "h3r-tab-icon";
 const POLL_MS = 2000;
 const IDLE_POLL_MS = 15000;
-const REQUEST_TIMEOUT_MS = 6000;
+// Two ceilings, because a busy server and a broken one look identical from here. A read
+// waits behind the loop that is encoding a segment, and behind the browser's own
+// connection queue; six seconds turned a working server into "连接异常". Idle answers on
+// this machine measure 1–6 ms, so patience costs nothing when nothing is running.
+const TIMEOUT_BUSY_MS = 15000;
+const TIMEOUT_IDLE_MS = 8000;
 // How many reads in a row may miss before the bar admits something is wrong. One miss
 // is the loop being busy with a segment, not a broken connection.
 const STREAK_BAD = 2;
@@ -298,8 +303,10 @@ function clock(ms) {
 function describeReadError(error) {
     if (error && error.name === "AbortError") {
         // Ran out of time. Not the same as a refused connection: this one usually
-        // clears itself, so it must not read like a fault.
-        return `读取超时，${Math.round(REQUEST_TIMEOUT_MS / 1000)} 秒内没有回应`;
+        // clears itself, so it must not read like a fault. The ceiling that was actually
+        // in force is on the error, so the sentence never quotes the wrong number.
+        const seconds = Math.round((error.timeoutMs || TIMEOUT_IDLE_MS) / 1000);
+        return `读取超时，${seconds} 秒内没有回应`;
     }
     if (error && error.status) {
         // The request layer falls back to "HTTP 500" as the message; repeating that
@@ -389,6 +396,18 @@ class RelayPanel {
             || record.cancelRequested);
     }
 
+    /**
+     * How long one read may take before it counts as missed.
+     *
+     * A segment being encoded holds the loop these routes answer on, and the browser's
+     * six connections per origin queue the poll behind previews, so the ceiling has to
+     * cover a wait, not just a reply. Nothing read yet counts as busy: the first answer
+     * is the one the whole panel depends on.
+     */
+    readTimeoutMs() {
+        return this.hasActive() || !this.lastOkAt ? TIMEOUT_BUSY_MS : TIMEOUT_IDLE_MS;
+    }
+
     start() {
         this.stop();
         this.load();
@@ -397,7 +416,9 @@ class RelayPanel {
 
     tick() {
         this.stop();
-        const delay = this.hasActive() ? POLL_MS : IDLE_POLL_MS;
+        // Until one read has landed there is nothing on screen to be stale, so the panel
+        // retries at the busy cadence instead of leaving a blank box for fifteen seconds.
+        const delay = this.hasActive() || !this.lastOkAt ? POLL_MS : IDLE_POLL_MS;
         this.timer = setTimeout(async () => {
             if (document.visibilityState === "visible" && !this.busy) await this.load();
             this.tick();
@@ -410,11 +431,14 @@ class RelayPanel {
     }
 
     async request(path, options = {}) {
+        const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : TIMEOUT_IDLE_MS;
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
-            const headers = Object.assign({}, options.headers);
-            const response = await api.fetchApi(path, Object.assign({ cache: "no-store", signal: controller.signal }, options, { headers }));
+            const passed = Object.assign({}, options);
+            delete passed.timeoutMs;
+            const headers = Object.assign({}, passed.headers);
+            const response = await api.fetchApi(path, Object.assign({ cache: "no-store", signal: controller.signal }, passed, { headers }));
             const body = await response.json().catch(() => ({}));
             if (!response.ok) {
                 const error = new Error(body.message || body.error || `HTTP ${response.status}`);
@@ -423,6 +447,11 @@ class RelayPanel {
                 throw error;
             }
             return body;
+        } catch (error) {
+            // The sentence about the timeout quotes this, so carry it along: the same
+            // panel uses two ceilings and "6 秒" would be a lie in half the cases.
+            if (error && error.name === "AbortError") error.timeoutMs = timeoutMs;
+            throw error;
         } finally {
             clearTimeout(timer);
         }
@@ -431,23 +460,33 @@ class RelayPanel {
     async load() {
         if (this.busy) return;
         this.busy = true;
-        try {
-            const [info, list] = await Promise.all([
-                this.request("/h3relay/info"),
-                this.request(`/h3relay/chains${this.showArchived ? "?archived=all" : ""}`),
-            ]);
-            this.info = info;
-            this.capabilities = Array.isArray(info.capabilities) ? info.capabilities : [];
-            this.chains = list.chains || [];
-            this.failure = "";
-            this.streak = 0;
+        const timeoutMs = this.readTimeoutMs();
+        const [info, list] = await Promise.allSettled([
+            this.request("/h3relay/info", { timeoutMs }),
+            this.request(`/h3relay/chains${this.showArchived ? "?archived=all" : ""}`, { timeoutMs }),
+        ]);
+        // Each answer is kept on its own account. Under Promise.all a slow /info threw
+        // away a list that had already arrived, and the panel drew that as the chains
+        // disappearing — the same look as a delete.
+        if (info.status === "fulfilled") {
+            this.info = info.value;
+            this.capabilities = Array.isArray(info.value.capabilities) ? info.value.capabilities : [];
+        }
+        if (list.status === "fulfilled") {
+            this.chains = list.value.chains || [];
+            // The stamp belongs to the list, which is what the stale hint describes.
             this.lastOkAt = Date.now();
             this.pruneDetails();
-        } catch (error) {
+        }
+        const missed = [info, list].find((item) => item.status === "rejected");
+        if (missed) {
             // The last good answer stays on screen: blanking the panel over a missed
             // poll would look exactly like every chain having disappeared.
             this.streak += 1;
-            this.failure = describeReadError(error);
+            this.failure = describeReadError(missed.reason);
+        } else {
+            this.failure = "";
+            this.streak = 0;
         }
         this.busy = false;
         this.paint();
@@ -674,6 +713,14 @@ class RelayPanel {
             empty.append(el("div", null, "暂无连拍任务"));
             empty.append(el("div", null, "手机上打开「连拍模式」提交后，这里会显示每一段的进度。"));
             this.root.append(empty);
+        } else if (!this.chains.length) {
+            // Never read successfully, so the panel does not yet know whether there is
+            // anything to show. An empty box under a red line reads as "my history is
+            // gone"; this says what is actually true — the list has not arrived yet.
+            const waiting = el("div", "h3r-empty");
+            waiting.append(el("div", null, "还没读到任务列表"));
+            waiting.append(el("div", null, "服务器上的记录不会因为读不到而消失，正在重试。"));
+            this.root.append(waiting);
         } else {
             const ordered = orderChains(this.chains);
             for (const record of ordered.slice(0, MAX_CARDS)) this.root.append(this.buildCard(record));

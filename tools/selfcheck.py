@@ -178,6 +178,16 @@ def check_panel() -> None:
     total_guard = panel[panel.rfind("if (", 0, total_at):total_at]
     expect(total_at > 0 and "queued" in total_guard,
            "queued chains still show a total duration")
+    # A read that has never landed must not leave an empty box: under a red line that
+    # reads as a lost history. The panel says the list has not arrived, and retries at
+    # the busy cadence instead of waiting fifteen seconds.
+    expect("还没读到任务列表" in panel, "a first read that misses still paints an empty panel")
+    # One ceiling for a busy server and a dead one alike made a working server look broken.
+    expect("TIMEOUT_BUSY_MS" in panel and "TIMEOUT_IDLE_MS" in panel,
+           "the panel reads with a single timeout whatever the server is doing")
+    # A slow /info must not discard a list that already arrived: that looked like a delete.
+    expect("Promise.allSettled" in panel and "Promise.all(" not in panel,
+           "the panel still throws one answer away when the other misses")
 
 
 def check_no_token() -> None:
