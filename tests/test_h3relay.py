@@ -311,6 +311,13 @@ class FailClosedTests(Scratch):
 
 
 class WaitTests(Scratch):
+    """The wait loop reads the queue through `_queue_spot`, so a stand-in answers there.
+
+    `live` in these tests keeps meaning what it always did — PRESENT / ABSENT /
+    UNKNOWN — because that is the question the assertions are about. PRESENT is
+    translated to "on the card"; a test that needs a queued prompt says so directly.
+    """
+
     def wait(self, case, record, seq_history, seq_live, **patches):
         history = list(seq_history)
         live = list(seq_live)
@@ -318,11 +325,15 @@ class WaitTests(Scratch):
         def fake_history(prompt_id):
             return history.pop(0) if history else (runner.ABSENT, None)
 
-        def fake_live(prompt_id):
-            return live.pop(0) if live else runner.ABSENT
+        def fake_spot(prompt_id):
+            value = live.pop(0) if live else runner.ABSENT
+            return runner.SPOT_RUNNING if value == runner.PRESENT else value
+
+        clock = patches.get("clock") or runner._now
 
         with mock.patch.object(runner, "_history", fake_history), \
-                mock.patch.object(runner, "_live", fake_live), \
+                mock.patch.object(runner, "_queue_spot", fake_spot), \
+                mock.patch.object(runner, "_now", clock), \
                 mock.patch.object(runner, "POLL_SECONDS", 0), \
                 mock.patch.object(runner, "LOST_GRACE_SECONDS", patches.get("lost", -1.0)), \
                 mock.patch.object(runner, "UNREADABLE_GRACE_SECONDS", patches.get("unreadable", -1.0)):
@@ -365,6 +376,91 @@ class WaitTests(Scratch):
         record["cancelRequested"] = True
         record["segs"][0]["promptId"] = "p1"
         self.assertEqual(self.wait(case, record, [], [runner.PRESENT, runner.ABSENT]), "cancelled")
+
+
+class SplitTimerTests(WaitTests):
+    """Two clocks: generating time against the segment timeout, queueing time separately.
+
+    1.3.7 started one wall clock at submit, so a segment that waited an hour behind
+    someone else's job and then rendered for three minutes was cancelled as a segment
+    that "did not finish within 60 minutes" — and the panel had spent that hour saying
+    it was generating.
+    """
+
+    def clock(self, step=60.0):
+        ticks = {"now": 0.0}
+
+        def tick():
+            value = ticks["now"]
+            ticks["now"] += step
+            return value
+        return tick
+
+    def test_queueing_never_counts_against_the_segment_timeout(self):
+        case = self.case()
+        record = self.record(policy={"segmentTimeoutSec": 60, "queueTimeoutSec": 0})
+        record["state"] = store.RUNNING
+        record["segs"][0]["promptId"] = "p1"
+        # Six looks at a queued prompt, one minute apart: six minutes' worth of polls
+        # against a one-minute timeout, and the segment has not started yet.
+        outcome = self.wait(
+            case, record,
+            [(runner.ABSENT, None)] * 6 + [(runner.FOUND, {"status": {"status_str": "success"}})],
+            [runner.SPOT_QUEUED] * 6,
+            clock=self.clock())
+        self.assertEqual(outcome, "success")
+
+    def test_generating_time_still_times_out(self):
+        case = self.case()
+        record = self.record(policy={"segmentTimeoutSec": 60, "queueTimeoutSec": 0})
+        record["state"] = store.RUNNING
+        record["segs"][0]["promptId"] = "p1"
+        outcome = self.wait(case, record, [], [runner.SPOT_RUNNING] * 6, clock=self.clock())
+        self.assertEqual(outcome, "timeout")
+
+    def test_queue_limit_is_its_own_verdict(self):
+        case = self.case()
+        record = self.record(policy={"segmentTimeoutSec": 3600, "queueTimeoutSec": 120})
+        record["state"] = store.RUNNING
+        record["segs"][0]["promptId"] = "p1"
+        outcome = self.wait(case, record, [], [runner.SPOT_QUEUED] * 6, clock=self.clock())
+        self.assertEqual(outcome, "queue_timeout")
+
+    def test_the_split_is_published_for_the_phone(self):
+        case = self.case()
+        record = self.record(policy={"segmentTimeoutSec": 3600, "queueTimeoutSec": 0})
+        record["state"] = store.RUNNING
+        record["segs"][0]["promptId"] = "p1"
+        self.wait(case, record,
+                  [(runner.ABSENT, None)] * 3 + [(runner.FOUND, {"status": {"status_str": "success"}})],
+                  [runner.SPOT_QUEUED] * 3, clock=self.clock())
+        self.assertGreaterEqual(record["queuedSec"], 120)
+        self.assertEqual(record["runningSec"], 0)
+
+    def test_zero_queue_timeout_means_no_limit(self):
+        self.assertIsNone(runner._queue_timeout_seconds({"policy": {"queueTimeoutSec": 0}}))
+        self.assertEqual(runner._queue_timeout_seconds({"policy": {}}),
+                         runner.DEFAULT_QUEUE_TIMEOUT)
+        self.assertEqual(runner._queue_timeout_seconds({"policy": {"queueTimeoutSec": "soon"}}),
+                         runner.DEFAULT_QUEUE_TIMEOUT)
+        self.assertEqual(runner._queue_timeout_seconds({"policy": {"queueTimeoutSec": 10 ** 9}}),
+                         runner.MAX_QUEUE_TIMEOUT)
+
+    def test_a_queue_timeout_is_named_and_never_cancels_a_segment(self):
+        case = self.case()
+        record = self.record()
+        seg = record["segs"][0]
+        seg["promptId"] = "p1"
+        queue = FakeQueue()
+        with mock.patch.object(runner, "_queue", lambda: queue), \
+                mock.patch.object(runner, "_queue_spot", lambda prompt_id: runner.ABSENT):
+            self.assertTrue(case._dequeue("p1"))
+        # Withdrawal only ever touches the waiting list — no interrupt is issued.
+        self.assertEqual(queue.interrupted, [])
+        self.assertEqual(len(queue.deleted), 1)
+        case._fail(record, seg, "waited 24 hours and never started", code="queue_timeout")
+        self.assertEqual(record["errorCode"], "queue_timeout")
+        self.assertEqual(store.summary(record)["errorCode"], "queue_timeout")
 
 
 class FakeQueue:
@@ -847,6 +943,45 @@ class NumericGateTests(ApiTests):
             response = self.create(params)
             self.assertEqual(response.status, 400, params)
             self.assertIn("must be between", self.body(response)["message"])
+
+
+class QueueTimeoutPolicyTests(ApiTests):
+    """`policy.queueTimeoutSec` is the second clock, so it is checked on its own."""
+
+    def test_zero_means_no_limit(self):
+        self.assertIsNone(self.api._policy_problem({"queueTimeoutSec": 0}))
+        self.assertIsNone(self.api._policy_problem({"segmentTimeoutSec": 600}))
+        self.assertIsNone(self.api._policy_problem({"queueTimeoutSec": 6 * 3600}))
+
+    def test_nonsense_limits_are_refused_by_name(self):
+        for value in (-5, 5, True, "later", float("nan"), 10 ** 9):
+            problem = self.api._policy_problem({"queueTimeoutSec": value})
+            self.assertIsNotNone(problem, value)
+            self.assertIn("queueTimeoutSec", problem)
+
+    def test_a_bad_limit_is_refused_before_the_plan_is_read(self):
+        response = asyncio.run(self.api.create_chain(self.Request({
+            "chainId": "c1", "templateId": "itv_h3_mobile_r2v", "segments": 1,
+            "plan": [{"prompt": "a"}],
+            "policy": {"queueTimeoutSec": -1}})))
+        self.assertEqual(response.status, 400)
+        self.assertEqual(self.body(response)["error"], "bad_policy")
+
+
+class SystemRouteTests(ApiTests):
+    def test_readings_answer_even_when_nothing_can_be_measured(self):
+        response = asyncio.run(self.api.system(self.Request(None)))
+        self.assertEqual(response.status, 200)
+        body = self.body(response)
+        self.assertIn("version", body)
+        self.assertIsInstance(body["gpus"], list)
+
+    def test_a_machine_without_psutil_or_nvml_still_answers(self):
+        from h3relay import system as system_info
+        with mock.patch.dict(sys.modules, {"psutil": None}):
+            body = system_info.sample(force=True)
+        self.assertIn("gpus", body)
+        self.assertIsNone(body.get("ram"))
 
 
 class TailVersionTests(Scratch):

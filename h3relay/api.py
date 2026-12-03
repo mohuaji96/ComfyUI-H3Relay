@@ -22,6 +22,7 @@ import uuid
 from aiohttp import web
 
 from . import VERSION, config, diagnostics, frame, graph, history, integrity
+from . import system as system_info
 from . import projects, runner, scheduler, store, stream, templates
 from . import tail as tails
 from . import events as events_module
@@ -64,6 +65,12 @@ CAPABILITIES = (
     # may lag a few seconds behind a delete. Anything that deletes and then reads it
     # back in the same breath should know that.
     "cachedUsage",
+    # /h3relay/system answers RAM and per-GPU readings for the phone's status panel.
+    "systemStats",
+    # A segment no longer loses its place to the queue's clock: `policy.queueTimeoutSec`
+    # bounds the wait, the segment timeout bounds the generating, and the summary says
+    # which of the two the time went into (`spot`, `queuedSec`, `runningSec`).
+    "splitTimers",
 )
 # Parameter ranges. A caller that sends 0 or a negative width used to reach ComfyUI and
 # fail there, after a queue slot had already been spent on it.
@@ -253,8 +260,31 @@ async def health(request):
             "default": runner.DEFAULT_SEGMENT_TIMEOUT,
             "min": runner.MIN_SEGMENT_TIMEOUT,
             "max": runner.MAX_SEGMENT_TIMEOUT,
+            # Counted against generating time alone; queueing has its own limit.
+            "runningOnly": True,
+        },
+        "queueTimeout": {
+            "default": runner.DEFAULT_QUEUE_TIMEOUT,
+            "max": runner.MAX_QUEUE_TIMEOUT,
+            # 0 asks for no limit at all.
+            "unlimited": 0,
         },
     })
+
+
+async def system(request):
+    """RAM and per-GPU readings for the phone's status panel.
+
+    Read-only and cheap: the sampler caches for a second and a half, so a panel held
+    open at the default five-second poll costs one NVML read per poll and nothing
+    else. Anything this machine cannot measure is simply absent from the answer —
+    a missing field draws no row, and no row is better than a zero that reads as idle.
+    """
+    try:
+        return _json(dict(system_info.sample(), version=VERSION))
+    except Exception as error:
+        LOGGER.exception("system readings failed")
+        return _json({"error": "internal", "message": str(error)}, 500)
 
 
 def _is_int(value) -> bool:
@@ -271,6 +301,35 @@ def _is_number(value) -> bool:
         # int too large for a double: `float(10 ** 400)` raises, and it raised out of
         # the route, past the caller's own try block.
         return False
+
+
+def _policy_problem(policy) -> str | None:
+    """Why this policy is unusable, or None.
+
+    Two clocks, so two fields: how long a segment may *generate*, and how long it may
+    wait for the card to be free. A queue limit of 0 is the phone's 「不限制」.
+    """
+    if not isinstance(policy, dict):
+        return "policy must be an object"
+    timeout = policy.get("segmentTimeoutSec")
+    if timeout is not None:
+        if not _is_number(timeout) or timeout <= 0:
+            return "policy.segmentTimeoutSec must be a positive number of seconds"
+        if not runner.MIN_SEGMENT_TIMEOUT <= float(timeout) <= runner.MAX_SEGMENT_TIMEOUT:
+            return "policy.segmentTimeoutSec must be between %d and %d seconds" % (
+                runner.MIN_SEGMENT_TIMEOUT, runner.MAX_SEGMENT_TIMEOUT)
+    queue = policy.get("queueTimeoutSec")
+    if queue is not None:
+        if not _is_number(queue):
+            return "policy.queueTimeoutSec must be a number of seconds (0 means no limit)"
+        if float(queue) < 0:
+            return "policy.queueTimeoutSec must be 0 (no limit) or a positive number of seconds"
+        if 0 < float(queue) < 60:
+            return "policy.queueTimeoutSec must be 0 or at least 60 seconds"
+        if float(queue) > runner.MAX_QUEUE_TIMEOUT:
+            return "policy.queueTimeoutSec must be 0 or at most %d seconds" % int(
+                runner.MAX_QUEUE_TIMEOUT)
+    return None
 
 
 def _checked_number(value, key: str) -> str | None:
@@ -316,15 +375,9 @@ async def create_chain(request):
     policy = body.get("policy")
     if policy is None:
         policy = {}
-    if not isinstance(policy, dict):
-        return _bad("bad_policy", "policy must be an object")
-    timeout = policy.get("segmentTimeoutSec")
-    if timeout is not None:
-        if not _is_number(timeout) or timeout <= 0:
-            return _bad("bad_policy", "policy.segmentTimeoutSec must be a positive number of seconds")
-        if not runner.MIN_SEGMENT_TIMEOUT <= float(timeout) <= runner.MAX_SEGMENT_TIMEOUT:
-            return _bad("bad_policy", "policy.segmentTimeoutSec must be between %d and %d seconds"
-                        % (runner.MIN_SEGMENT_TIMEOUT, runner.MAX_SEGMENT_TIMEOUT))
+    problem = _policy_problem(policy)
+    if problem:
+        return _bad("bad_policy", problem)
 
     numbering = body.get("numbering") or {}
     if not isinstance(numbering, dict):
@@ -1165,15 +1218,9 @@ async def draft_update(request):
         draft["numbering"] = numbering
     policy = body.get("policy")
     if policy is not None:
-        if not isinstance(policy, dict):
-            return _bad("bad_policy", "policy must be an object")
-        timeout = policy.get("segmentTimeoutSec")
-        if timeout is not None:
-            if not _is_number(timeout) or timeout <= 0:
-                return _bad("bad_policy", "policy.segmentTimeoutSec must be a positive number")
-            if not runner.MIN_SEGMENT_TIMEOUT <= float(timeout) <= runner.MAX_SEGMENT_TIMEOUT:
-                return _bad("bad_policy", "policy.segmentTimeoutSec must be between %d and %d seconds"
-                            % (runner.MIN_SEGMENT_TIMEOUT, runner.MAX_SEGMENT_TIMEOUT))
+        problem = _policy_problem(policy)
+        if problem:
+            return _bad("bad_policy", problem)
         draft["policy"] = policy
     for key in ("title", "description"):
         if key in body:
@@ -1407,6 +1454,7 @@ def register_routes() -> None:
     routes = PromptServer.instance.routes
     routes.get("/h3relay/info")(info)
     routes.get("/h3relay/health")(health)
+    routes.get("/h3relay/system")(system)
     routes.get("/h3relay/chains")(chain_list)
     routes.get("/h3relay/history")(history_list)
     routes.post("/h3relay/chains/cleanup")(chain_cleanup)

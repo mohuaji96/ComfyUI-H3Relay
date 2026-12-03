@@ -31,9 +31,17 @@ from . import tail as tails
 
 POLL_SECONDS = 2.0
 LOST_GRACE_SECONDS = 20.0
+# How long one segment may spend *generating*. Queueing is not generating: a segment
+# that sat an hour behind someone else's job and then rendered for three minutes did
+# nothing wrong, and 1.3.7 charged those three minutes plus the hour against this.
 DEFAULT_SEGMENT_TIMEOUT = 3600.0
 MIN_SEGMENT_TIMEOUT = 30.0
 MAX_SEGMENT_TIMEOUT = 24 * 3600.0
+# The separate backstop for the wait before the card is free. Far longer than the
+# generation timeout because waiting costs nothing, and a chain that gave up while it
+# was still fourth in line would be worse than one that waited. 0 means no limit.
+DEFAULT_QUEUE_TIMEOUT = 86400.0
+MAX_QUEUE_TIMEOUT = 7 * 24 * 3600.0
 # How long the queue may stay unreadable before a segment counts as lost. Answering
 # "still running" to a broken queue made the loop wait out the whole segment timeout
 # with nothing on the card.
@@ -74,6 +82,9 @@ FOUND = "found"
 ABSENT = "absent"
 UNKNOWN = "unknown"
 PRESENT = "present"
+# Where a prompt is, when it is still somewhere: on the card, or in line for it.
+SPOT_RUNNING = "on_card"
+SPOT_QUEUED = "in_line"
 
 
 class StorageUnavailable(RuntimeError):
@@ -102,6 +113,29 @@ def _timeout_seconds(record: dict) -> float:
     return max(MIN_SEGMENT_TIMEOUT, min(MAX_SEGMENT_TIMEOUT, number))
 
 
+def _queue_timeout_seconds(record: dict) -> float | None:
+    """How long a segment may stay queued. None is the "no limit" setting.
+
+    Kept apart from [_timeout_seconds] on purpose: one is a promise about the card,
+    the other about the queue, and folding them together is exactly the bug this
+    replaces. An unreadable value falls back to the default rather than to no limit,
+    so a hand-edited policy cannot leave a chain waiting forever by accident.
+    """
+    policy = record.get("policy")
+    value = policy.get("queueTimeoutSec") if isinstance(policy, dict) else None
+    if value is None:
+        return DEFAULT_QUEUE_TIMEOUT
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_QUEUE_TIMEOUT
+    if number != number or number in (float("inf"), float("-inf")):
+        return DEFAULT_QUEUE_TIMEOUT
+    if number <= 0:
+        return None
+    return min(MAX_QUEUE_TIMEOUT, number)
+
+
 def _queue():
     from server import PromptServer  # type: ignore
 
@@ -127,12 +161,17 @@ def _history(prompt_id: str) -> tuple[str, dict | None]:
     return FOUND, entry
 
 
-def _live(prompt_id: str) -> str:
-    """PRESENT / ABSENT / UNKNOWN — still queued or currently running, or was not.
+def _now() -> float:
+    """The one clock the wait loop reads. Separated so a test can drive it."""
+    return time.monotonic()
 
-    The three answers are not the same thing. Answering "yes" to a broken queue left
-    the loop waiting out an hour of nothing; answering "no" would resubmit a segment
-    that is still on the card. Unknown has to stay unknown.
+
+def _queue_spot(prompt_id: str) -> str:
+    """[SPOT_RUNNING] / [SPOT_QUEUED] / ABSENT / UNKNOWN — where the prompt is.
+
+    The two "present" answers used to be one, which made every waiting segment look
+    like it was generating: the timer ran, the panel said 生成中, and an hour spent
+    behind someone else's job was reported as an hour on this chain's card.
     """
     if not prompt_id:
         return ABSENT
@@ -140,13 +179,30 @@ def _live(prompt_id: str) -> str:
         running, queued = _queue().get_current_queue_volatile()
     except Exception:
         return UNKNOWN
-    for item in list(running) + list(queued):
+    for item in list(running):
         try:
             if item[1] == prompt_id:
-                return PRESENT
+                return SPOT_RUNNING
+        except (TypeError, IndexError):
+            continue
+    for item in list(queued):
+        try:
+            if item[1] == prompt_id:
+                return SPOT_QUEUED
         except (TypeError, IndexError):
             continue
     return ABSENT
+
+
+def _live(prompt_id: str) -> str:
+    """PRESENT / ABSENT / UNKNOWN — still in the queue or on the card, or was not.
+
+    The three answers are not the same thing. Answering "yes" to a broken queue left
+    the loop waiting out an hour of nothing; answering "no" would resubmit a segment
+    that is still on the card. Unknown has to stay unknown.
+    """
+    spot = _queue_spot(prompt_id)
+    return PRESENT if spot in (SPOT_RUNNING, SPOT_QUEUED) else spot
 
 
 def _size_of(path: str) -> int | None:
@@ -679,6 +735,25 @@ class Runner:
         finally:
             self.active = None
 
+    def _dequeue(self, prompt_id: str | None) -> bool:
+        """Takes a *waiting* prompt off the queue; never interrupts a running one.
+
+        True when the prompt is not on the card afterwards — withdrawn, or already
+        gone. False means it slipped onto the card and is generating after all, which
+        is a different thing to report than "it was withdrawn".
+        """
+        if not prompt_id:
+            return True
+        try:
+            _queue().delete_queue_item(lambda item: item[1] == prompt_id)
+        except Exception:
+            import logging
+
+            logging.getLogger("h3relay").warning(
+                "could not withdraw prompt %s from the queue", prompt_id)
+            return False
+        return _queue_spot(prompt_id) != SPOT_RUNNING
+
     def _reconcile_cancels(self) -> None:
         """Settles a hard stop whose prompt was still on the card when it was asked for.
 
@@ -914,7 +989,21 @@ class Runner:
                 # generating a segment nobody will collect, and say how long it waited.
                 self._cancel(seg["promptId"])
                 minutes = max(1, int(_timeout_seconds(record) / 60))
-                self._fail(record, seg, "the segment did not finish within %d minutes; it was cancelled" % minutes)
+                self._fail(record, seg, "the segment did not finish within %d minutes of generating; it was cancelled" % minutes)
+                return
+            if outcome == "queue_timeout":
+                # The card was never free, so nothing was rendered and nothing is
+                # thrown away. Withdraw the waiting prompt — that never cuts a running
+                # one — and stop with a name for what happened.
+                withdrawn = self._dequeue(seg.get("promptId"))
+                limit = _queue_timeout_seconds(record) or 0
+                hours = max(1, int(round(limit / 3600.0)))
+                note = ("the segment waited %d hours and never started; it was taken off the queue"
+                        % hours)
+                if not withdrawn:
+                    note = ("the segment waited %d hours and started generating just as the "
+                            "queue limit was reached" % hours)
+                self._fail(record, seg, note, code="queue_timeout")
                 return
 
             try:
@@ -1200,13 +1289,41 @@ class Runner:
         )
 
     async def _wait(self, record: dict, seg: dict) -> str | None:
-        """What happened to the segment. Only a confident absence counts as lost."""
+        """What happened to the segment. Only a confident absence counts as lost.
+
+        Two clocks, because two different things can take too long. `generating` counts
+        only the seconds the queue named this prompt as the one on the card; `waiting`
+        counts only the seconds it sat in line. 1.3.7 charged both against the segment
+        timeout, so a chain that queued behind an hour of other work was reported as a
+        segment that ran for an hour and then cancelled — nothing had gone wrong with
+        it, and the card it never touched was blamed.
+        """
         prompt_id = seg["promptId"]
         timeout = _timeout_seconds(record)
-        began = time.monotonic()
+        queue_limit = _queue_timeout_seconds(record)
+        # The cancel branch keeps the plain wall clock: a stop was asked for, and how
+        # long the queue takes to confirm it has nothing to do with either clock.
+        began = _now()
+        generating = 0.0
+        waiting = 0.0
+        seen_at = began
+        spot = None
         missing_since = None
         unreadable_since = None
         while True:
+            now = _now()
+            # The seconds since the previous look belong to whichever clock the queue
+            # named then. A look that could not read the queue belongs to neither.
+            if spot == SPOT_RUNNING:
+                generating += now - seen_at
+            elif spot == SPOT_QUEUED:
+                waiting += now - seen_at
+            seen_at = now
+            # Published for the phone's 「排队中 · 已排 X 分钟」 row. Memory only: this
+            # moves every two seconds and a write per poll is a write per poll.
+            record["queuedSec"] = int(waiting)
+            record["runningSec"] = int(generating)
+            record["spot"] = spot if spot in (SPOT_RUNNING, SPOT_QUEUED) else None
             if record["state"] == store.STOPPED:
                 return None
             if record.get("cancelRequested"):
@@ -1232,14 +1349,15 @@ class Runner:
                         # The entry settles nothing. Not a failure, and not confirmed.
                         return "cancel_unconfirmed"
                     return "error"
-                live = _live(prompt_id)
+                spot = _queue_spot(prompt_id)
+                live = PRESENT if spot in (SPOT_RUNNING, SPOT_QUEUED) else spot
                 if state == UNKNOWN and live == ABSENT:
                     # The queue no longer has it, but the history cannot say whether it
                     # finished first. "Cancelled" would be a guess with a video behind
                     # it, so the answer waits for the same grace as any unreadable
                     # window and then admits it does not know.
-                    unreadable_since = unreadable_since or time.monotonic()
-                    if time.monotonic() - unreadable_since > UNREADABLE_GRACE_SECONDS:
+                    unreadable_since = unreadable_since or _now()
+                    if _now() - unreadable_since > UNREADABLE_GRACE_SECONDS:
                         record["cancelOutcome"] = {"promptId": prompt_id, "confirmed": False,
                                                    "unknown": True}
                         return "cancel_unconfirmed"
@@ -1248,14 +1366,14 @@ class Runner:
                 elif live == UNKNOWN or state == UNKNOWN:
                     # Ask again; the queue may be restarting. Only give up after the
                     # same grace any other unreadable window gets.
-                    unreadable_since = unreadable_since or time.monotonic()
-                    if time.monotonic() - unreadable_since > UNREADABLE_GRACE_SECONDS:
+                    unreadable_since = unreadable_since or _now()
+                    if _now() - unreadable_since > UNREADABLE_GRACE_SECONDS:
                         record["cancelOutcome"] = {"promptId": prompt_id, "confirmed": False,
                                                    "unknown": True}
                         return "cancel_unconfirmed"
                 else:
                     unreadable_since = None
-                if time.monotonic() - began > timeout:
+                if _now() - began > timeout:
                     # The interruption was asked for long ago and the prompt is still on
                     # the card. Say so rather than looping forever, and do not call it
                     # stopped: nobody verified that.
@@ -1275,24 +1393,30 @@ class Runner:
                     # nothing must not be reported as a broken segment.
                     return "unreadable"
                 return "error"
-            live = _live(prompt_id)
+            spot = _queue_spot(prompt_id)
+            record["spot"] = spot if spot in (SPOT_RUNNING, SPOT_QUEUED) else None
+            live = PRESENT if spot in (SPOT_RUNNING, SPOT_QUEUED) else spot
             if state == UNKNOWN or live == UNKNOWN:
                 # Neither "running" nor "lost": hold the missing timer, and give up only
                 # after a while — and then as "unknown", never as "lost".
                 missing_since = None
-                unreadable_since = unreadable_since or time.monotonic()
-                if time.monotonic() - unreadable_since > UNREADABLE_GRACE_SECONDS:
+                unreadable_since = unreadable_since or _now()
+                if _now() - unreadable_since > UNREADABLE_GRACE_SECONDS:
                     return "unreadable"
             elif live == PRESENT:
                 missing_since = None
                 unreadable_since = None
             else:
                 unreadable_since = None
-                missing_since = missing_since or time.monotonic()
-                if time.monotonic() - missing_since > LOST_GRACE_SECONDS:
+                missing_since = missing_since or _now()
+                if _now() - missing_since > LOST_GRACE_SECONDS:
                     return "lost"
-            if time.monotonic() - began > timeout:
+            # Only the seconds the prompt was actually on the card count against the
+            # segment timeout. Waiting in line has its own, much longer, backstop.
+            if generating > timeout:
                 return "timeout"
+            if queue_limit is not None and waiting > queue_limit:
+                return "queue_timeout"
             await asyncio.sleep(POLL_SECONDS)
 
     def _error_text(self, seg: dict) -> str:
@@ -1427,16 +1551,26 @@ class Runner:
         # the segment produced after a restart, so it is required.
         self.require(record)
 
-    def _fail(self, record: dict, seg: dict, message: str) -> None:
+    def _fail(self, record: dict, seg: dict, message: str,
+              code: str | None = None) -> None:
+        """Stops the chain on a segment that did not produce a video.
+
+        `code` is for the failures a client has to tell apart from a broken render —
+        a queue that never freed up is the one that matters: the phone offers a retry,
+        and offering "retry" for something that was never attempted would hide the
+        queue behind a render error. Left as None for an ordinary failure.
+        """
         import logging
 
         logging.getLogger("h3relay").warning("chain %s: segment %d failed: %s",
                                              record.get("chainId"), seg.get("index"), message)
         seg["state"] = SEG_FAILED
         seg["note"] = message
+        seg["errorCode"] = code
         seg["finishedAt"] = int(time.time() * 1000)
         record["state"] = store.FAILED
         record["error"] = "segment %d: %s" % (seg["index"], message)
+        record["errorCode"] = code
         record["stopRequested"] = False
         record["cancelRequested"] = False
         record["pauseRequested"] = False

@@ -464,6 +464,17 @@ def summary(record: dict, with_segments: bool = False) -> dict:
         "parentSegmentIndex": record.get("parentSegmentIndex"),
         "queuedAt": record.get("queuedAt") or record.get("createdAt"),
         "archivedAt": record.get("archivedAt"),
+        # Why the chain stopped, when the reason is one a client acts on differently
+        # from a broken render (`queue_timeout`: nothing was generated at all).
+        "errorCode": record.get("errorCode"),
+        # Time the current segment spent waiting in line and time it spent on the card.
+        # Two numbers because they mean opposite things: one is why nothing has happened
+        # yet, the other is how long it has been working.
+        "queuedSec": int(record.get("queuedSec") or 0),
+        "runningSec": int(record.get("runningSec") or 0),
+        # "on_card" / "in_line" / None. The phone says 「排队中」 from this instead of
+        # guessing from the state, which cannot tell waiting from generating.
+        "spot": record.get("spot"),
     }
     if with_segments:
         body["segments"] = segs
