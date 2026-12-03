@@ -549,6 +549,64 @@ def check_chain_control() -> None:
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+def check_retry_seed() -> None:
+    """A re-run has to render a different clip, or it is GPU time for nothing.
+
+    Every segment of a chain is painted from the project's one seed, so a retry that
+    left the plan alone handed back the same video. Checked here because it is a
+    property of the record after the call, not of any one route.
+    """
+    from unittest import mock
+
+    from h3relay import config, runner, store
+
+    original = config.CHAINS_PATH
+    scratch = tempfile.mkdtemp(prefix="h3r-seed-")
+    config.CHAINS_PATH = scratch
+    try:
+        case = runner.Runner()
+        plan = [{"prompt": "p%d" % index, "params": {}, "references": [],
+                 "graph": {"9": {"inputs": {"seed": index * 100}}}} for index in (1, 2)]
+        case.add(store.new_record("seed-1", "itv_h3_mobile_r2v", "x", plan, {}, {}))
+        record = case.get("seed-1")
+        record["state"] = store.DONE
+        for seg in record["segs"]:
+            seg["state"] = "done"
+
+        before = record["plan"][1]["graph"]["9"]["inputs"]["seed"]
+        with mock.patch.object(case, "ensure_started", lambda: None):
+            outcome = case.retry_segment("seed-1", 2, "target_only")
+        expect(outcome.get("ok") is True, "a re-run of a finished segment was refused")
+        after = record["plan"][1]["graph"]["9"]["inputs"]["seed"]
+        expect(after != before, "the re-run kept the segment's own seed")
+        expect(after != record["plan"][0]["graph"]["9"]["inputs"]["seed"],
+               "the re-run re-used the seed of the segment before it")
+        expect(record["segs"][1].get("seed") == after, "the row does not say what it renders with")
+        expect(runner.effective_seed(record, 2) == after, "the reported seed is not the rolled one")
+        attempt = record["segs"][1]["attempts"][-1]
+        expect(attempt.get("seedFrom") == before and attempt.get("seedTo") == after,
+               "the attempt log does not record the seed change")
+
+        # A seed wired from another node belongs to that node: rewriting it would break
+        # the graph the user painted, so nothing is rolled and nothing is claimed.
+        record["plan"][0] = {"prompt": "p1", "params": {}, "references": [],
+                             "graph": {"9": {"inputs": {"seed": ["7", 0]}}}}
+        record["segs"][0]["state"] = "done"
+        # The first re-run put the chain back in the queue; this check is about a seed,
+        # not about being idle.
+        record["state"] = store.DONE
+        with mock.patch.object(case, "ensure_started", lambda: None):
+            wired = case.retry_segment("seed-1", 1, "target_only")
+        expect(wired.get("ok") is True, "a graph with a wired seed could not be re-run")
+        expect(record["plan"][0]["graph"]["9"]["inputs"]["seed"] == ["7", 0],
+               "a wired seed was rewritten")
+        expect(record["segs"][0]["attempts"][-1].get("seedTo") is None,
+               "a wired seed was reported as rolled")
+    finally:
+        config.CHAINS_PATH = original
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
 def check_13_features() -> None:
     """The pieces 1.3.0 adds, checked without a server, a queue or a GPU."""
     import io
@@ -674,6 +732,8 @@ def main() -> int:
     check_project_name()
     print("chain control")
     check_chain_control()
+    print("retry seed")
+    check_retry_seed()
 
     print("routes")
     check_routes()

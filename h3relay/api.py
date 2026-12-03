@@ -681,7 +681,15 @@ async def chain_status(request):
         return _json({"error": "unknown_chain"}, 404)
     # The one route that carries the rows: a caller that asked for this chain by id
     # wants its segments, while the list route must not ship fifty of them.
-    return _json(store.summary(record, with_segments=True))
+    body = store.summary(record, with_segments=True)
+    # Each row also says what that segment renders with now. A re-run rolls a new seed,
+    # and this is the only way the phone can tell such a row from one that was never
+    # touched — copied rather than written back, so reading a chain never edits it.
+    body["segments"] = [
+        dict(seg, seed=runner.effective_seed(record, int(seg.get("index") or 0)))
+        for seg in record.get("segs") or []
+    ]
+    return _json(body)
 
 
 async def chain_list(request):

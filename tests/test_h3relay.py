@@ -1082,6 +1082,124 @@ class RetryTests(Scratch):
         self.assertEqual(case.retry_segment(record["chainId"], 1)["reason"], "still_running")
 
 
+class RetrySeedTests(Scratch):
+    """A re-run has to render something else, or it was GPU time for nothing."""
+
+    def finished(self, count=3):
+        case = self.case()
+        record = store.save(self.record(count=count))
+        case.records[record["chainId"]] = record
+        for seg in record["segs"]:
+            seg["state"] = runner.SEG_DONE
+            seg["video"] = "v%d.mp4" % seg["index"]
+        record["state"] = store.DONE
+        return case, record
+
+    def retry(self, case, record, index, mode="target_only"):
+        with mock.patch.object(case, "ensure_started", lambda: None):
+            return case.retry_segment(record["chainId"], index, mode)
+
+    def test_the_target_gets_a_seed_it_has_not_used(self):
+        case, record = self.finished()
+        before = record["plan"][1]["seed"]
+        outcome = self.retry(case, record, 2)
+        self.assertTrue(outcome["ok"])
+        after = record["plan"][1]["seed"]
+        self.assertNotEqual(after, before)
+        # And never the one the segment before it renders with.
+        self.assertNotEqual(after, record["plan"][0]["seed"])
+        attempt = record["segs"][1]["attempts"][-1]
+        self.assertEqual((attempt["seedFrom"], attempt["seedTo"]), (before, after))
+        self.assertEqual(record["segs"][1]["seed"], after)
+
+    def test_only_the_touched_segments_are_rolled(self):
+        case, record = self.finished()
+        untouched = record["plan"][0]["seed"]
+        outcome = self.retry(case, record, 2, "target_and_following")
+        self.assertTrue(outcome["ok"])
+        self.assertEqual(record["plan"][0]["seed"], untouched)
+        self.assertNotEqual(record["plan"][1]["seed"], 2)
+        self.assertNotEqual(record["plan"][2]["seed"], 3)
+
+    def test_a_seed_inside_the_graph_is_rewritten_too(self):
+        # The phone paints the whole graph, so this — not the plan's own seed — is where
+        # the value that reaches the sampler actually lives.
+        case = self.case()
+        record = store.save(self.record(count=2))
+        case.records[record["chainId"]] = record
+        record["plan"][0] = {"prompt": "p1", "params": {}, "references": [],
+                             "graph": {"9": {"inputs": {"seed": 111}},
+                                       "12": {"inputs": {"noise_seed": 222}}}}
+        record["plan"][1] = {"prompt": "p2", "params": {}, "references": [],
+                             "graph": {"9": {"inputs": {"seed": 333}}}}
+        record["state"] = store.FAILED
+        record["segs"][1]["state"] = runner.SEG_FAILED
+        outcome = self.retry(case, record, 2)
+        self.assertTrue(outcome["ok"])
+        rolled = record["plan"][1]["graph"]["9"]["inputs"]["seed"]
+        self.assertNotEqual(rolled, 333)
+        self.assertNotEqual(rolled, 111, "it re-used the previous segment's seed")
+        self.assertEqual(record["segs"][1]["seed"], rolled)
+
+    def test_a_wired_seed_is_left_alone(self):
+        # ["7", 0] is a wire to another node's output, not a value. Rewriting it would
+        # break the graph the user painted.
+        case = self.case()
+        record = store.save(self.record(count=1))
+        case.records[record["chainId"]] = record
+        record["plan"] = [{"prompt": "p1", "params": {}, "references": [],
+                           "graph": {"9": {"inputs": {"seed": ["7", 0], "steps": 20}}}}]
+        record["state"] = store.FAILED
+        record["segs"][0]["state"] = runner.SEG_FAILED
+        outcome = self.retry(case, record, 1)
+        self.assertTrue(outcome["ok"])
+        self.assertEqual(record["plan"][0]["graph"]["9"]["inputs"]["seed"], ["7", 0])
+        self.assertIsNone(record["segs"][0]["attempts"][-1]["seedTo"])
+        self.assertNotIn("seed", record["segs"][0])
+
+    def test_a_plan_seed_does_not_stand_in_for_a_wired_graph(self):
+        # The graph runs, the plan's own seed field does not. With every seed in the graph
+        # wired to another node there is no literal to rewrite, so a new number written down
+        # here would be a promise the picture does not keep: the row would show a seed that
+        # never reached the sampler.
+        case = self.case()
+        record = store.save(self.record(count=1))
+        case.records[record["chainId"]] = record
+        record["plan"] = [{"prompt": "p1", "params": {}, "references": [], "seed": 777,
+                           "graph": {"9": {"inputs": {"seed": ["7", 0], "steps": 20}}}}]
+        record["state"] = store.FAILED
+        record["segs"][0]["state"] = runner.SEG_FAILED
+        outcome = self.retry(case, record, 1)
+        self.assertTrue(outcome["ok"])
+        self.assertEqual(record["plan"][0]["seed"], 777)
+        self.assertEqual(record["plan"][0]["graph"]["9"]["inputs"]["seed"], ["7", 0])
+        self.assertNotIn("seed", record["segs"][0])
+        attempt = record["segs"][0]["attempts"][-1]
+        self.assertEqual((attempt["seedFrom"], attempt["seedTo"]), (None, None))
+        self.assertEqual(runner.effective_seed(record, 1), 777)
+
+    def test_a_rolled_seed_is_what_the_row_reports(self):
+        case, record = self.finished(count=2)
+        self.retry(case, record, 2)
+        self.assertEqual(runner.effective_seed(record, 2), record["plan"][1]["seed"])
+        # Before any re-run the plan is the only thing naming one.
+        self.assertEqual(runner.effective_seed(record, 1), record["plan"][0]["seed"])
+        self.assertIsNone(runner.effective_seed(record, 9))
+
+
+class DetailSeedRouteTests(ApiTests):
+    def test_the_rows_carry_the_seed_without_editing_the_record(self):
+        record = store.save(self.record("c9", count=2))
+        record["plan"] = [dict(step, seed=500 + step["seed"]) for step in record["plan"]]
+        runner.RUNNER.records["c9"] = record
+        response = asyncio.run(self.api.chain_status(
+            self.Request(None, match={"chain_id": "c9"})))
+        rows = self.body(response)["segments"]
+        self.assertEqual([row["seed"] for row in rows], [501, 502])
+        # Reading a chain must never write its "_segments" back.
+        self.assertEqual([seg.get("seed") for seg in record["segs"]], [None, None])
+
+
 class HistoryTests(Scratch):
     def test_filters_and_archived_handling(self):
         from h3relay import history

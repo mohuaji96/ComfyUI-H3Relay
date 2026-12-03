@@ -21,6 +21,7 @@ Two rules run through everything below:
 import asyncio
 import json
 import os
+import random
 import shutil
 import time
 import uuid
@@ -75,6 +76,12 @@ SEG_IN_FLIGHT = (SEG_SUBMITTING, SEG_QUEUED, SEG_RUNNING, SEG_EXTRACTING)
 # How a re-run is scoped. "target_only" re-renders the segment the user pointed at and
 # marks what follows as stale; "target_and_following" re-renders everything from there.
 RETRY_MODES = ("target_only", "target_and_following")
+
+# Seeds stay under the smallest cap found in a graph that reads one: Easy-Use's easy
+# seed node refuses anything above 2^50 and drops the whole output with it. Rolling a
+# re-run inside the same range is what keeps a retried segment from being refused for
+# a reason that has nothing to do with the user's request.
+SEED_MAX = 1_125_899_906_842_624
 
 # History / queue answers. `unknown` is a real answer and must never be folded into
 # either of the others.
@@ -340,6 +347,57 @@ def _tail_token(record: dict, seg: dict) -> str:
     """
     return "%s|%s|%s" % (seg.get("activeTailVersionId") or "", seg.get("tailFile") or "",
                          record.get("tail") or "")
+
+
+def graph_seeds(prepared) -> list:
+    """(node id, input name, value) for every literal seed a graph carries.
+
+    A list is a wire to another node's output: that seed is that node's business, not
+    this module's, so links are left alone. Strings of digits are read as numbers
+    because a graph that travelled through a text field can hold them that way.
+    """
+    found = []
+    if not isinstance(prepared, dict):
+        return found
+    for node_id, node in prepared.items():
+        inputs = node.get("inputs") if isinstance(node, dict) else None
+        if not isinstance(inputs, dict):
+            continue
+        for key in ("seed", "noise_seed"):
+            value = inputs.get(key)
+            if isinstance(value, bool) or isinstance(value, list):
+                continue
+            if isinstance(value, int):
+                found.append((node_id, key, value))
+            elif isinstance(value, float) and value.is_integer():
+                found.append((node_id, key, int(value)))
+            elif isinstance(value, str) and value.strip().lstrip("-").isdigit():
+                found.append((node_id, key, int(value.strip())))
+    return found
+
+
+def seeds_of(step) -> list:
+    """Every seed a plan step names, however it names it."""
+    if not isinstance(step, dict):
+        return []
+    values = [value for _node, _key, value in graph_seeds(step.get("graph") or {})]
+    seed = step.get("seed")
+    if isinstance(seed, int) and not isinstance(seed, bool):
+        values.append(seed)
+    return values
+
+
+def effective_seed(record: dict, index: int) -> int | None:
+    """What segment [index] will render with now, or None when nothing names a seed."""
+    plan = record.get("plan") or []
+    if not 0 < index <= len(plan):
+        return None
+    for seg in record.get("segs") or []:
+        if int(seg.get("index") or 0) == index and isinstance(seg.get("seed"), int):
+            # A re-run wrote this one down: it is newer than anything in the plan.
+            return int(seg["seed"])
+    seeds = seeds_of(plan[index - 1])
+    return seeds[0] if seeds else None
 
 
 def _folders(root: str):
@@ -1706,9 +1764,11 @@ class Runner:
         touched = record["segs"][index - 1:] if mode == "target_and_following" \
             else record["segs"][index - 1:index]
         for seg in touched:
+            seed_from, seed_to = self._reroll_seed(record, seg)
             seg.setdefault("attempts", []).append({
                 "kind": "manual_retry", "mode": mode, "at": int(time.time() * 1000),
                 "from": seg.get("state"), "promptId": seg.get("promptId"),
+                "seedFrom": seed_from, "seedTo": seed_to,
             })
             seg["state"] = SEG_PENDING
             seg["promptId"] = None
@@ -1737,7 +1797,8 @@ class Runner:
         record["cancelRequested"] = False
         record["cancelState"] = None
         record["restartCheck"] = False
-        events.log(chain_id, "segment_retry", segment=index, mode=mode)
+        events.log(chain_id, "segment_retry", segment=index, mode=mode,
+                   seed=effective_seed(record, index))
         self.require(record)
         self.ensure_started()
         return {"ok": True, "mode": mode, "chain": store.summary(record, with_segments=True)}
@@ -1858,6 +1919,54 @@ class Runner:
         except RecordGone as error:
             return {"ok": False, "reason": "chain_deleted", "message": str(error)}
         return {"ok": True, "tail": version, "chain": store.summary(record, with_segments=True)}
+
+    def _reroll_seed(self, record: dict, seg: dict) -> tuple:
+        """Gives a re-run segment a seed it has not used, and says which.
+
+        Every segment of a chain is painted from the project's one seed, so re-running
+        a segment with the record untouched hands back the same clip: the same prompt,
+        the same tail, the same noise. That is a retry that looks like it did nothing,
+        and a second render nobody asked for. A new value also differs from the segment
+        before it, so the two never share their noise either.
+
+        Returns (before, after). Both are None when the graph names no seed of its own —
+        a seed wired from another node is that node's value, and rewriting it would
+        break the graph the user painted.
+        """
+        index = int(seg.get("index") or 0)
+        plan = record.get("plan") or []
+        if not 0 < index <= len(plan) or not isinstance(plan[index - 1], dict):
+            return None, None
+        step = plan[index - 1]
+        cells = graph_seeds(step.get("graph") or {})
+        previous = seeds_of(step)
+        if not previous:
+            return None, None
+        # A brought graph is what actually runs, so a graph whose seeds are all wires has
+        # nothing here of its own to change. Rolling a value that only reaches the record
+        # would put a new seed on a clip painted from the same noise as before — the very
+        # thing this method exists to prevent, wearing a number that says otherwise.
+        brought = step.get("graph")
+        if isinstance(brought, dict) and brought and not cells:
+            return None, None
+        # What the new value has to differ from: this segment's own last seed, and the
+        # one the segment before it renders with.
+        avoid = set(previous)
+        if index > 1:
+            avoid.update(seeds_of(plan[index - 2]))
+        new = random.randint(0, SEED_MAX)
+        for _ in range(16):
+            if new not in avoid:
+                break
+            new = random.randint(0, SEED_MAX)
+        if cells:
+            for node_id, key, _value in cells:
+                step["graph"][node_id]["inputs"][key] = new
+        if isinstance(step.get("seed"), int) and not isinstance(step.get("seed"), bool):
+            step["seed"] = new
+        # Written down so the phone can show what this segment renders with now.
+        seg["seed"] = new
+        return previous[0], new
 
     def _mark_stale(self, record: dict, index: int) -> None:
         """Everything after a changed tail no longer started from what it started from."""
