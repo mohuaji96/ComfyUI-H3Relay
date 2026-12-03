@@ -14,10 +14,12 @@ A record that cannot be read is never thrown away either. It is reported by
 than silent.
 """
 
+import itertools
 import json
 import logging
 import os
 import re
+import threading
 import time
 
 from . import config
@@ -106,6 +108,34 @@ def _path(chain_id: str) -> str:
     return os.path.join(config.CHAINS_PATH, chain_id + ".json")
 
 
+# One lock per chain, held while its file is being replaced. The loop writes, and so do
+# the worker threads that verify a segment or take a tail picture; two writers on one
+# chain used to share the single `<id>.json.tmp` name, so one could rename a half-written
+# file into place while the other was still filling it.
+_CHAIN_LOCKS: dict[str, threading.RLock] = {}
+_CHAIN_LOCKS_GUARD = threading.Lock()
+_TMP_SEQUENCE = itertools.count(1)
+
+
+def _lock_for(chain_id: str) -> threading.RLock:
+    with _CHAIN_LOCKS_GUARD:
+        lock = _CHAIN_LOCKS.get(chain_id)
+        if lock is None:
+            lock = threading.RLock()
+            _CHAIN_LOCKS[chain_id] = lock
+        return lock
+
+
+def exists(chain_id: str) -> bool:
+    """Whether this chain still has a file.
+
+    Asked before a write that was prepared elsewhere: work that started ten seconds ago
+    may finish after the user deleted the chain, and a plain save would put the record
+    back — pointing at files this delete either removed or refused to remove.
+    """
+    return bool(valid_id(chain_id)) and os.path.isfile(_path(chain_id))
+
+
 def save(record: dict) -> dict:
     """Writes the record and returns it; raises if the bytes did not reach the disk.
 
@@ -114,29 +144,39 @@ def save(record: dict) -> dict:
     recorded the segment it is actually running.
     """
     path = _path(record["chainId"])
-    if _is_legacy(path):
-        # A record from an older schema is copied aside before its first rewrite. If
-        # that copy cannot be made, the original is left exactly as it is: an upgrade
-        # must never be the moment a record becomes unrecoverable.
-        if backup(record["chainId"]) is None:
-            raise OSError("the original record could not be backed up before rewriting it")
-    record["schemaVersion"] = SCHEMA_VERSION
-    record["updatedAt"] = int(time.time() * 1000)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(record, handle, ensure_ascii=False, indent=2)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
-    try:
-        # The rename itself has to reach the disk too, or the old file comes back.
-        folder = os.open(config.CHAINS_PATH, os.O_RDONLY)
+    with _lock_for(record["chainId"]):
+        if _is_legacy(path):
+            # A record from an older schema is copied aside before its first rewrite. If
+            # that copy cannot be made, the original is left exactly as it is: an upgrade
+            # must never be the moment a record becomes unrecoverable.
+            if backup(record["chainId"]) is None:
+                raise OSError("the original record could not be backed up before rewriting it")
+        record["schemaVersion"] = SCHEMA_VERSION
+        record["updatedAt"] = int(time.time() * 1000)
+        # Unique per write: a shared name lets one writer rename another's half-written
+        # bytes into place. The temporary file is gone either way, so nothing accumulates.
+        tmp = "%s.%d-%d.tmp" % (path, os.getpid(), next(_TMP_SEQUENCE))
         try:
-            os.fsync(folder)
-        finally:
-            os.close(folder)
-    except (AttributeError, OSError):
-        pass  # Windows cannot fsync a directory; the file sync above is all there is.
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(record, handle, ensure_ascii=False, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        try:
+            # The rename itself has to reach the disk too, or the old file comes back.
+            folder = os.open(config.CHAINS_PATH, os.O_RDONLY)
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
+        except (AttributeError, OSError):
+            pass  # Windows cannot fsync a directory; the file sync above is all there is.
     invalidate()
     return record
 
@@ -323,10 +363,14 @@ def delete(chain_id: str) -> bool:
     if not valid_id(chain_id):
         return False
     path = _path(chain_id)
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        return False
+    # The same lock a save takes: a delete that lands between two writes of one chain
+    # must not leave the record behind, and a save that starts after it must not bring
+    # it back.
+    with _lock_for(chain_id):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            return False
     try:
         folder = os.open(config.CHAINS_PATH, os.O_RDONLY)
         try:

@@ -91,6 +91,16 @@ class StorageUnavailable(RuntimeError):
     """The record could not be written; the chain must not run unrecorded."""
 
 
+class RecordGone(RuntimeError):
+    """The chain was deleted while work on it was still running elsewhere.
+
+    A verification or a tail copy can take seconds, and the user can delete the chain in
+    the middle of it. Saving the answer then writes a record nobody asked for, holding a
+    file this delete either removed or refused to remove — the chain comes back from the
+    dead and the phone lists a video that will not play.
+    """
+
+
 class SubmitError(RuntimeError):
     pass
 
@@ -287,6 +297,38 @@ def _folder(name: str) -> str:
 def _absolute(item: dict) -> str:
     return os.path.join(_folder(str(item.get("type") or "output")),
                         item.get("subfolder") or "", item["filename"])
+
+
+# Where a segment's video may be removed from. Input is deliberately absent: those are
+# the user's own pictures, and a record naming one is a reference, not an artifact.
+DELETABLE_TYPES = ("output", "temp")
+
+
+def artifact_path(seg: dict, trust_legacy: bool = False) -> tuple[str | None, str]:
+    """The one place that turns a segment record into a file path, and says how sure it is.
+
+    Every writer and reader of `videoType`/`videoSubfolder`/`videoName` goes through here.
+    That used to be three separate concatenations, and the delete path built its path
+    from output/ alone regardless of the type the record had saved — so a temp result
+    was never found, and an output file with the same name was removed instead.
+
+    Returns (path, reason). The path is None when the record does not name a file
+    unambiguously; `reason` then says why, and a caller about to delete must refuse
+    rather than guess. `trust_legacy` is for reading only: a 1.2.0 record wrote nothing
+    but the name relative to output/, which is a fine place to look for a file and a
+    bad place to take one from.
+    """
+    name = str(seg.get("videoName") or "")
+    kind = str(seg.get("videoType") or "")
+    if name and kind:
+        return os.path.join(_folder(kind), str(seg.get("videoSubfolder") or ""), name), ""
+    if trust_legacy and seg.get("video"):
+        return os.path.join(config.output_dir(), str(seg["video"])), ""
+    if name or seg.get("video"):
+        # Written before the type was recorded: the same name could be in output or in
+        # temp, and picking one is how the wrong file gets deleted.
+        return None, "type_not_recorded"
+    return None, "no_video"
 
 
 def _tail_token(record: dict, seg: dict) -> str:
@@ -488,8 +530,17 @@ class Runner:
                                                    record.get("chainId"))
             return record
 
-    def require(self, record: dict) -> dict:
-        """Writes the record and raises [StorageUnavailable] when it did not land."""
+    def require(self, record: dict, guarded: bool = False) -> dict:
+        """Writes the record and raises [StorageUnavailable] when it did not land.
+
+        `guarded` is for a write whose answer was computed somewhere else — on a worker
+        thread, or in a previous event. It refuses to recreate a record the user deleted
+        in the meantime, instead of resurrecting the chain around stale contents.
+        """
+        if guarded:
+            chain_id = str(record.get("chainId") or "")
+            if not chain_id or chain_id not in self.records or not store.exists(chain_id):
+                raise RecordGone("chain %s was deleted while this work was running" % chain_id)
         try:
             return store.save(record)
         except Exception as error:
@@ -1434,15 +1485,13 @@ class Runner:
 
     def _recorded_video(self, seg: dict) -> str | None:
         """The absolute path of the video this record already names, when it is there."""
-        name = str(seg.get("videoName") or "")
-        if not name and not seg.get("video"):
-            return None
-        folder = _folder(str(seg.get("videoType") or "output"))
-        candidate = os.path.join(folder, seg.get("videoSubfolder") or "", name)
-        if os.path.isfile(candidate):
+        candidate, _ = artifact_path(seg)
+        if candidate and os.path.isfile(candidate):
             return candidate
-        fallback = os.path.join(config.output_dir(), str(seg.get("video") or ""))
-        if seg.get("video") and os.path.isfile(fallback):
+        # Reading may fall back to the output folder: a 1.2.0 record wrote the name
+        # relative to it, and finding a file there is not the same act as deleting one.
+        fallback, _ = artifact_path(seg, trust_legacy=True)
+        if fallback and os.path.isfile(fallback):
             return fallback
         return None
 
@@ -1693,8 +1742,13 @@ class Runner:
         self.ensure_started()
         return {"ok": True, "mode": mode, "chain": store.summary(record, with_segments=True)}
 
-    def set_manual_tail(self, chain_id: str, index: int, image: str) -> dict:
-        """Uses a picture from the input folder as segment [index]'s last frame."""
+    def plan_manual_tail(self, chain_id: str, index: int, image: str) -> dict:
+        """The slow half of a manual tail: copies and measures the picture, writes nothing.
+
+        Runs on a worker thread, so it reads the record and returns a result instead of
+        changing it. The old shape did the whole thing off the loop, which meant a chain
+        deleted during the copy had its record written straight back afterwards.
+        """
         record = self.get(chain_id)
         if not record:
             return {"ok": False, "reason": "unknown_chain"}
@@ -1707,15 +1761,52 @@ class Runner:
         seg = self._segment(record, index)
         if seg is None:
             return {"ok": False, "reason": "bad_segment"}
+        token = _tail_token(record, seg)
         try:
-            version = tails.adopt_manual(chain_id, seg, image)
+            version_id, params = tails.stage_manual(chain_id, seg, image)
         except (ValueError, OSError) as error:
+            return {"ok": False, "reason": "bad_image", "message": str(error)}
+        return {"ok": True, "segment": index, "image": image, "versionId": version_id,
+                "params": params, "token": token}
+
+    def commit_manual_tail(self, chain_id: str, index: int, prepared: dict) -> dict:
+        """The fast half: re-reads the chain and only then records the new tail."""
+        record = self.get(chain_id)
+        if not record:
+            # The picture was already copied for a chain that existed a moment ago, so
+            # this is not a bad id: it is a chain the user deleted while the copy ran.
+            return {"ok": False, "reason": "chain_deleted",
+                    "message": "the chain was deleted while the picture was being copied"}
+        seg = self._segment(record, index)
+        if seg is None:
+            return {"ok": False, "reason": "bad_segment"}
+        if _tail_token(record, seg) != prepared.get("token"):
+            # The tail was changed while the picture was being copied. The newer choice
+            # wins; this one is already on disk as a version and stays there.
+            return {"ok": False, "reason": "tail_changed",
+                    "message": "this segment's tail was changed while the picture was being "
+                               "copied; the newer one was kept"}
+        try:
+            version = tails.register(chain_id, seg, str(prepared["versionId"]), "manual",
+                                     source_video=None, params=prepared.get("params") or {})
+        except OSError as error:
             return {"ok": False, "reason": "bad_image", "message": str(error)}
         record["tail"] = version["file"]
         self._mark_stale(record, index)
-        events.log(chain_id, "tail_manual", segment=index, version=version["id"], file=image)
-        self.require(record)
+        events.log(chain_id, "tail_manual", segment=index, version=version["id"],
+                   file=prepared.get("image"))
+        try:
+            self.require(record, guarded=True)
+        except RecordGone as error:
+            return {"ok": False, "reason": "chain_deleted", "message": str(error)}
         return {"ok": True, "tail": version, "chain": store.summary(record, with_segments=True)}
+
+    def set_manual_tail(self, chain_id: str, index: int, image: str) -> dict:
+        """Uses a picture from the input folder as segment [index]'s last frame."""
+        prepared = self.plan_manual_tail(chain_id, index, image)
+        if not prepared.get("ok"):
+            return prepared
+        return self.commit_manual_tail(chain_id, index, prepared)
 
     def reextract_tail(self, chain_id: str, index: int) -> dict:
         """Cuts the tail of segment [index] again from its own video, as a new version."""
@@ -1730,10 +1821,9 @@ class Runner:
         seg = self._segment(record, index)
         if seg is None or not seg.get("video"):
             return {"ok": False, "reason": "no_video"}
-        source = os.path.join(_folder(seg.get("videoType") or "output"),
-                              seg.get("videoSubfolder") or "", seg.get("videoName") or "")
-        if not os.path.isfile(source):
-            source = os.path.join(config.output_dir(), seg["video"])
+        source = self._recorded_video(seg)
+        if not source:
+            return {"ok": False, "reason": "no_video"}
         # Cutting a tail takes as long as ffmpeg needs, and the phone may meanwhile pick
         # a different one by hand. The answer carries what the tail was before the cut,
         # so committing cannot silently overwrite the newer choice.
@@ -1762,7 +1852,11 @@ class Runner:
         record["tail"] = version["file"]
         self._mark_stale(record, index)
         events.log(chain_id, "tail_reextract", segment=index, version=version["id"])
-        self.require(record)
+        try:
+            # The frame was cut while the loop was free to delete this chain.
+            self.require(record, guarded=True)
+        except RecordGone as error:
+            return {"ok": False, "reason": "chain_deleted", "message": str(error)}
         return {"ok": True, "tail": version, "chain": store.summary(record, with_segments=True)}
 
     def _mark_stale(self, record: dict, index: int) -> None:
@@ -1771,8 +1865,12 @@ class Runner:
             if int(seg.get("index") or 0) > index and seg.get("state") == SEG_DONE:
                 seg["stale"] = True
 
-    def verify_segment(self, chain_id: str, index: int, kind: str = "video") -> dict:
-        """Checks one recorded file is really there and readable. Never re-renders."""
+    def plan_verify(self, chain_id: str, index: int, kind: str = "video") -> dict:
+        """Where the file is, and the state the check started from. Writes nothing.
+
+        Decoding a long clip takes seconds and runs on a worker thread; the answer is
+        stored afterwards, by [commit_verify], where the record can be looked at again.
+        """
         record = self.get(chain_id)
         if not record:
             return {"ok": False, "reason": "unknown_chain"}
@@ -1784,14 +1882,27 @@ class Runner:
             if path:
                 path = os.path.join(config.input_dir(), path)
         else:
-            path = None
-            if seg.get("video"):
-                path = os.path.join(_folder(seg.get("videoType") or "output"),
-                                    seg.get("videoSubfolder") or "",
-                                    seg.get("videoName") or "")
-                if not os.path.isfile(path):
-                    path = os.path.join(config.output_dir(), seg["video"])
-        result = integrity.check(path, "image" if kind == "tail" else "video")
+            path = self._recorded_video(seg) if seg.get("video") else None
+            if path is None and (seg.get("video") or seg.get("videoName")):
+                # The record names a file the disk does not have. Handing the checker the
+                # place it should be lets it answer "not on disk" instead of "nothing was
+                # recorded", which would blame the wrong side.
+                path, _ = artifact_path(seg)
+                if path is None:
+                    path, _ = artifact_path(seg, trust_legacy=True)
+        return {"ok": True, "segment": index, "kind": kind, "path": path}
+
+    def commit_verify(self, chain_id: str, index: int, kind: str, result: dict) -> dict:
+        """Stores what a check found, after looking at the chain again."""
+        record = self.get(chain_id)
+        if not record:
+            # The chain was deleted while the file was being decoded. Discarding the
+            # answer is right; writing it back would recreate the record.
+            return {"ok": False, "reason": "chain_deleted",
+                    "message": "the chain was deleted while this check was running"}
+        seg = self._segment(record, index)
+        if seg is None:
+            return {"ok": False, "reason": "bad_segment"}
         target = "integrity" if kind != "tail" else "tailIntegrity"
         seg[target] = result
         record["segmentsChecked"] = int(record.get("segmentsChecked") or 0) + 1
@@ -1799,9 +1910,20 @@ class Runner:
                    status=result.get("status"), reason=result.get("reason"))
         # Required, not best effort: a check whose answer never reached the disk would be
         # reported as a success and gone by the next page load.
-        self.require(record)
+        try:
+            self.require(record, guarded=True)
+        except RecordGone as error:
+            return {"ok": False, "reason": "chain_deleted", "message": str(error)}
         return {"ok": True, "segment": index, "kind": kind, "result": result,
                 "brief": integrity.brief(result)}
+
+    def verify_segment(self, chain_id: str, index: int, kind: str = "video") -> dict:
+        """Checks one recorded file is really there and readable. Never re-renders."""
+        planned = self.plan_verify(chain_id, index, kind)
+        if not planned.get("ok"):
+            return planned
+        result = integrity.check(planned.get("path"), "image" if kind == "tail" else "video")
+        return self.commit_verify(chain_id, index, kind, result)
 
     def archive(self, chain_id: str, flag: bool = True) -> dict:
         record = self.get(chain_id)
@@ -1898,13 +2020,40 @@ class Runner:
         return self._save(record)
 
     # -- removal -----------------------------------------------------------
+    def _deletable_roots(self) -> tuple[str, ...]:
+        """The folders a chain's own artifacts may be removed from, fully resolved."""
+        return tuple(os.path.realpath(_folder(kind)) for kind in DELETABLE_TYPES)
+
+    def _referenced_elsewhere(self, chain_id: str, target: str) -> str | None:
+        """The other chain pointing at this same file, if one does.
+
+        Two projects can name one result — copying a project reuses the video on purpose.
+        Removing it from under the copy would leave a chain that plays nothing, so the
+        file stays and the answer names the chain that still wants it.
+        """
+        self.load()
+        for other_id, other in self.records.items():
+            if other_id == chain_id:
+                continue
+            for seg in other.get("segs") or []:
+                path, _ = artifact_path(seg, trust_legacy=True)
+                if path and os.path.realpath(path) == target and os.path.isfile(path):
+                    return other_id
+        return None
+
     def forget(self, chain_id: str, delete_outputs: bool = False) -> dict:
         """Deletes one record the user asked to delete; never anything else by accident.
 
         Refused while the chain is running or still in ComfyUI's queue: the file is the
         only place that says what is on the card. Videos and tails are kept unless the
-        caller explicitly asked for them, and only files that resolve inside ComfyUI's
-        own output folder are ever removed.
+        caller explicitly asked for them.
+
+        Each file is resolved through [artifact_path] — the same function the record was
+        written with — and is only removed when the record states both the type and the
+        name, the result lands inside output or temp, and no other chain names it. A
+        record that cannot prove all three keeps its file and says why in `skipped`; a
+        delete that removes nothing is still a successful record delete, and the caller
+        has to be able to tell those two apart.
         """
         record = self.get(chain_id)
         if not record:
@@ -1914,24 +2063,37 @@ class Runner:
         removed = []
         skipped = []
         if delete_outputs:
-            root = os.path.realpath(config.output_dir())
+            roots = self._deletable_roots()
             for seg in record.get("segs") or []:
-                for name in (seg.get("video"),):
-                    if not name:
-                        continue
-                    target = os.path.realpath(os.path.join(root, name))
-                    if not target.startswith(root + os.sep) or not os.path.isfile(target):
-                        skipped.append(name)
-                        continue
-                    try:
-                        os.remove(target)
-                        removed.append(name)
-                    except OSError:
-                        skipped.append(name)
+                label = str(seg.get("video") or seg.get("videoName") or "")
+                target, why = artifact_path(seg)
+                if target is None:
+                    if why != "no_video":
+                        skipped.append({"file": label, "reason": why})
+                    continue
+                resolved = os.path.realpath(target)
+                if not any(resolved.startswith(root + os.sep) for root in roots):
+                    skipped.append({"file": label, "reason": "outside_output"})
+                    continue
+                if not os.path.isfile(resolved):
+                    skipped.append({"file": label, "reason": "missing"})
+                    continue
+                holder = self._referenced_elsewhere(chain_id, resolved)
+                if holder:
+                    skipped.append({"file": label, "reason": "shared", "chainId": holder})
+                    continue
+                try:
+                    os.remove(resolved)
+                    removed.append(label)
+                except OSError as error:
+                    skipped.append({"file": label, "reason": "in_use", "message": str(error)})
         try:
             store.delete(chain_id)
         except OSError as error:
-            return {"removed": False, "reason": "could_not_delete", "message": str(error)}
+            # Whatever was already unlinked stays unlinked. Reporting "nothing happened"
+            # would leave the caller unable to find out which files are gone.
+            return {"removed": False, "reason": "could_not_delete", "message": str(error),
+                    "files": removed, "skipped": skipped}
         self.records.pop(chain_id, None)
         return {"removed": True, "files": removed, "skipped": skipped}
 

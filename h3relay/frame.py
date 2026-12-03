@@ -12,6 +12,7 @@ carrying a short `code`. The engine records that code and stops the chain: a
 "extracting" forever, retrying a tool that will never answer.
 """
 
+import itertools
 import os
 import shutil
 import subprocess
@@ -109,15 +110,45 @@ def _average_brightness(path: str) -> float:
     return sum(data) / float(len(data))
 
 
-def _scratch() -> str:
-    """One reusable probe file inside the plugin's own folder.
+_PROBE_SEQUENCE = itertools.count(1)
 
-    The plugin never deletes anything on its own, so the sample frame is overwritten
-    in place instead of removed: no scratch files accumulate beside a chain's output.
-    """
+
+def _probe_dir() -> str:
+    """The one folder this module is ever allowed to remove anything from."""
     from . import config
 
-    return os.path.join(config.BASE_DIR, "tail_probe.png")
+    return os.path.join(config.BASE_DIR, ".probe")
+
+
+def _scratch() -> str:
+    """A probe file of this extraction's own, inside the plugin's folder.
+
+    One shared name was a race: the loop's automatic extraction and a manual one for a
+    different chain could run at the same time, and the second overwrite made the
+    brightness that decided where to cut come from the other video. The chosen moment
+    was then wrong — a fade-out read as a bright frame.
+
+    The caller removes it when it is done with it, so nothing accumulates.
+    """
+    return os.path.join(_probe_dir(), "%d-%d.png" % (os.getpid(), next(_PROBE_SEQUENCE)))
+
+
+def _drop(path: str) -> None:
+    """Removes a probe file — this module's own, in its own folder.
+
+    The path check is not decoration: this is the only place outside the user's delete
+    button that unlinks anything, and it must never be reachable for a video.
+    """
+    if os.path.dirname(path) != _probe_dir():
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        return
+    try:
+        os.rmdir(_probe_dir())
+    except OSError:
+        pass  # Another extraction still has its own file in there.
 
 
 def extract_tail(video: str, out_png: str, backoffs=BACKOFF_MS, max_edge: int = MAX_EDGE) -> dict:
@@ -126,18 +157,22 @@ def extract_tail(video: str, out_png: str, backoffs=BACKOFF_MS, max_edge: int = 
         raise FrameError("the segment's video is gone: %s" % video, "video_missing")
     length = duration_seconds(video)
     work = _scratch()
-    chosen = None
-    average = -1.0
-    for back in backoffs:
-        position = max(0.0, length - float(back) / 1000.0)
-        if not _grab(video, position, work):
-            continue
-        average = _average_brightness(work)
-        if average < 0:
-            continue
-        chosen = position
-        if average >= BLACK_AVERAGE:
-            break
+    try:
+        os.makedirs(os.path.dirname(work), exist_ok=True)
+        chosen = None
+        average = -1.0
+        for back in backoffs:
+            position = max(0.0, length - float(back) / 1000.0)
+            if not _grab(video, position, work):
+                continue
+            average = _average_brightness(work)
+            if average < 0:
+                continue
+            chosen = position
+            if average >= BLACK_AVERAGE:
+                break
+    finally:
+        _drop(work)
     if chosen is None:
         raise FrameError("no readable frame at the end of the clip", "no_frame")
     scale = "scale='min(%d,iw)':'min(%d,ih)':force_original_aspect_ratio=decrease" % (max_edge, max_edge)

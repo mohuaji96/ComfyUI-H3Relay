@@ -147,13 +147,17 @@ def register(chain_id: str, seg: dict, version_id: str, source: str,
     return version
 
 
-def adopt_manual(chain_id: str, seg: dict, image: str, note: str | None = None) -> dict:
-    """Copies a picture the user picked into its own version file.
+def stage_manual(chain_id: str, seg: dict, image: str) -> tuple[str, dict]:
+    """Copies and checks a picture the user picked; returns (version id, its params).
 
     The original stays where it is: this plugin does not move or rewrite anything the
     user put in the input folder, it only reads it once. The copy is measured before it
-    is registered, so a truncated or mislabelled file is refused instead of becoming
+    is handed back, so a truncated or mislabelled file is refused instead of becoming
     the picture the next segment starts from.
+
+    Split from [register] because this half is the slow one and runs on a worker thread.
+    It creates a file and returns what it found; it does not touch the segment, which
+    belongs to a record only the loop may write.
     """
     from . import graph, integrity
 
@@ -171,8 +175,14 @@ def adopt_manual(chain_id: str, seg: dict, image: str, note: str | None = None) 
     shutil.copy2(source, target)
     if integrity.check(target, "image").get("status") != "valid":
         raise ValueError("%s was copied but the copy cannot be read back" % image)
+    return version_id, {"copiedFrom": image}
+
+
+def adopt_manual(chain_id: str, seg: dict, image: str, note: str | None = None) -> dict:
+    """Copies a picture into a new version and registers it in one go."""
+    version_id, params = stage_manual(chain_id, seg, image)
     return register(chain_id, seg, version_id, "manual", source_video=None,
-                    params={"copiedFrom": image}, note=note)
+                    params=params, note=note)
 
 
 def versions(seg: dict) -> list[dict]:

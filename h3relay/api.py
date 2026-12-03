@@ -105,6 +105,41 @@ def _legacy_digest(steps: list[dict]) -> str:
     return hashlib.sha256(body).hexdigest()
 
 
+# What a 1.2.0 record wrote into each segment's plan. A newer request can carry fields
+# that record never had — the transition mode, the caller's own graph — and those cannot
+# be compared at all, which is different from comparing them and finding a difference.
+LEGACY_PLAN_KEYS = ("prompt", "params", "references", "seed", "startImage")
+
+
+def _legacy_plan_differs(recorded: list, incoming: list) -> str | None:
+    """The first field that proves the two plans differ, or None when they agree.
+
+    A 1.2.0 record was upgraded by checking that it matched *itself*: the stored digest
+    against the stored plan. The request was never part of that test, so the same
+    chainId with a rewritten prompt answered "duplicate" and kept the old chain. This
+    compares the request to the record, one segment and one field at a time.
+    """
+    if len(recorded) != len(incoming):
+        return "the stored chain has %d segments and this request has %d" % (
+            len(recorded), len(incoming))
+    for position, (old, new) in enumerate(zip(recorded, incoming), 1):
+        if not isinstance(old, dict):
+            return "segment %d of the stored chain is unreadable" % position
+        if new.get("graph") and not old.get("graph"):
+            return "segment %d is rendered by this caller and the stored chain cannot " \
+                   "show what it was rendered from" % position
+        for key in LEGACY_PLAN_KEYS:
+            mine = new.get(key)
+            if key not in old:
+                if mine:
+                    return "segment %d's %s was never recorded by the stored chain" % (
+                        position, key)
+                continue
+            if old.get(key) != mine:
+                return "segment %d's %s is not what the stored chain holds" % (position, key)
+    return None
+
+
 def _plan_digest(template_id: str, template_hash: str, steps: list[dict], numbering: dict,
                  policy: dict) -> str:
     """A fingerprint of what the chain will generate, for telling a retry from a clash.
@@ -465,19 +500,26 @@ async def create_chain(request):
         legacy = False
         if existing.get("planHashVersion") == PLAN_DIGEST_VERSION:
             same = bool(stored) and stored == digest
+            why = None if same else "the stored plan hash is not the hash of this plan"
         else:
-            # A 1.2.0 record hashed the per-segment plan alone. Comparing on that formula
-            # is the only test available, but it says nothing about the template, the
-            # project name or the timeout — so a match is reported as a legacy match and
-            # the record is left exactly as it is. Rewriting its hash with the new digest
-            # would make the next call compare a new hash against a plan it never covered,
-            # which is how a different chain passed as a duplicate.
-            legacy = bool(stored) and stored == _legacy_digest(existing.get("plan") or [])
-            same = legacy
-            if legacy:
+            # A 1.2.0 record hashed the per-segment plan alone. Two separate questions,
+            # because a legacy record can only answer them one at a time:
+            #   1. does the stored digest match the stored plan? (the record is intact)
+            #   2. does this request match the stored plan? (it is the same chain)
+            # Only the first was asked before, and its answer was reported as the second.
+            intact = bool(stored) and stored == _legacy_digest(existing.get("plan") or [])
+            legacy = intact
+            if not intact:
+                same = False
+                why = "the stored chain's plan hash does not match its own plan"
+            else:
+                why = _legacy_plan_differs(existing.get("plan") or [], steps)
+                same = why is None
+            if same:
                 # Upgrade by hashing what the record itself holds — never by copying the
                 # request's digest over it. That copy is what made two different plans
                 # compare equal forever afterwards.
+                previous = (existing.get("planHash"), existing.get("planHashVersion"))
                 existing["planHash"] = _plan_digest(
                     existing.get("templateId") or "",
                     existing.get("templateHash") or "",
@@ -486,11 +528,24 @@ async def create_chain(request):
                     existing.get("policy") or {},
                 )
                 existing["planHashVersion"] = PLAN_DIGEST_VERSION
-                runner.RUNNER._save(existing)
+                try:
+                    runner.RUNNER.require(existing)
+                except runner.StorageUnavailable:
+                    # Not on disk means not upgraded: the next call has to run the same
+                    # comparison again rather than trust a hash nobody wrote down.
+                    existing["planHash"], existing["planHashVersion"] = previous
+                    legacy = True
+                else:
+                    legacy = False
         if not same:
             return _json({"error": "duplicate_mismatch",
-                          "message": "chainId %s is already used by a different plan" % chain_id,
-                          "planHashVersion": existing.get("planHashVersion") or 1}, 409)
+                          "message": "chainId %s is already used by a different plan: %s"
+                                     % (chain_id, why or "the plans differ"),
+                          "detail": why,
+                          "planHashVersion": existing.get("planHashVersion") or 1,
+                          "legacyHash": legacy,
+                          "project": store._chain_name(existing),
+                          "segments": existing.get("segments") or 0}, 409)
         return _json({"accepted": True, "chainId": chain_id, "duplicate": True,
                       "legacyHash": legacy,
                       "templates": existing.get("templateHash") or "",
@@ -775,9 +830,18 @@ async def chain_delete(request):
         if reason == "still_running":
             return _json({"error": "still_running",
                           "message": "this chain is still queued or running; stop it first"}, 409)
-        return _json({"error": "delete_failed", "message": outcome.get("message") or reason}, 500)
-    return _json({"chainId": chain_id, "removed": True,
-                  "files": outcome.get("files") or [], "skipped": outcome.get("skipped") or []})
+        return _json({"error": "delete_failed", "message": outcome.get("message") or reason,
+                      # The record survived, but files may already be gone. Saying only
+                      # "failed" leaves the caller sure of nothing.
+                      "files": outcome.get("files") or [],
+                      "skipped": outcome.get("skipped") or []}, 500)
+    files = outcome.get("files") or []
+    skipped = outcome.get("skipped") or []
+    # Two answers in one: the record is gone either way, and each file it named is
+    # either gone or still there with a reason. A phone that shows only "deleted" hides
+    # the videos a locked file kept on disk.
+    return _json({"chainId": chain_id, "removed": True, "files": files, "skipped": skipped,
+                  "outputsRemoved": len(files), "outputsKept": len(skipped)})
 
 
 def _index_of(request) -> int:
@@ -829,11 +893,17 @@ async def segment_tail(request):
     image = body.get("image")
     if not isinstance(image, str) or not image.strip():
         return _bad("bad_image", "image must be a file name inside the server's input folder")
+    chain_id = request.match_info.get("chain_id", "")
+    index = _index_of(request)
     try:
         # The picture is copied and decoded before it is accepted, which is file work.
-        outcome = await asyncio.to_thread(
-            runner.RUNNER.set_manual_tail, request.match_info.get("chain_id", ""),
-            _index_of(request), image.strip())
+        # The thread only returns what it found; recording it is done below, on the loop,
+        # where the chain can be looked at again before anything is written.
+        prepared = await asyncio.to_thread(runner.RUNNER.plan_manual_tail, chain_id, index,
+                                           image.strip())
+        if not prepared.get("ok"):
+            return _refused(prepared)
+        outcome = runner.RUNNER.commit_manual_tail(chain_id, index, prepared)
     except runner.StorageUnavailable as error:
         return _json({"error": "storage_unavailable", "message": str(error)}, 503)
     if outcome.get("reason") == "unknown_chain":
@@ -897,12 +967,21 @@ async def segment_verify(request):
     kind = body.get("kind") or "video"
     if kind not in ("video", "tail"):
         return _bad("bad_kind", "kind must be video or tail")
+    chain_id = request.match_info.get("chain_id", "")
+    index = _index_of(request)
+    planned = runner.RUNNER.plan_verify(chain_id, index, kind)
+    if not planned.get("ok"):
+        return _refused(planned)
     # Decoding a video to answer "is this readable" takes seconds on a long clip and
     # minutes on a slow disk. Off the loop: every other route, including the phone's
-    # two-second poll, is served by the same one.
-    outcome = await asyncio.to_thread(
-        runner.RUNNER.verify_segment, request.match_info.get("chain_id", ""),
-        _index_of(request), kind)
+    # two-second poll, is served by the same one. What comes back is a measurement, not
+    # a record: storing it happens below, where the chain is looked at again.
+    result = await asyncio.to_thread(
+        integrity.check, planned.get("path"), "image" if kind == "tail" else "video")
+    try:
+        outcome = runner.RUNNER.commit_verify(chain_id, index, kind, result)
+    except runner.StorageUnavailable as error:
+        return _json({"error": "storage_unavailable", "message": str(error)}, 503)
     if outcome.get("reason") == "unknown_chain":
         return _json({"error": "unknown_chain"}, 404)
     if not outcome.get("ok"):
@@ -1041,7 +1120,7 @@ async def chain_cleanup(request):
     if not isinstance(ids, list) or not ids or len(ids) > 100:
         return _bad("bad_chain_ids", "chainIds must be a list of 1-100 chain ids")
     outputs = body.get("outputs") is True
-    removed, refused = [], []
+    removed, refused, file_results = [], [], {}
     for chain_id in ids:
         if not isinstance(chain_id, str) or not store.valid_id(chain_id):
             refused.append({"chainId": str(chain_id)[:64], "reason": "bad_id"})
@@ -1056,11 +1135,19 @@ async def chain_cleanup(request):
             refused.append({"chainId": chain_id, "reason": "protected", "message": reason})
             continue
         outcome = runner.RUNNER.forget(chain_id, outputs)
+        files = outcome.get("files") or []
+        skipped = outcome.get("skipped") or []
+        if outputs and (files or skipped):
+            # Kept out of `removed`, which is a list of ids the frontend already reads.
+            # A file that could not be removed has to survive the batch, or a cleanup of
+            # twenty chains silently loses the one video a player was holding open.
+            file_results[chain_id] = {"files": files, "skipped": skipped}
         if outcome.get("removed"):
             removed.append(chain_id)
         else:
-            refused.append({"chainId": chain_id, "reason": outcome.get("reason") or "failed"})
-    return _json({"removed": removed, "refused": refused})
+            refused.append({"chainId": chain_id, "reason": outcome.get("reason") or "failed",
+                            "files": files, "skipped": skipped})
+    return _json({"removed": removed, "refused": refused, "fileResults": file_results})
 
 
 async def project_export(request):
@@ -1407,8 +1494,13 @@ async def chain_branch(request):
 
 def _refused(outcome: dict):
     reason = outcome.get("reason")
+    if reason == "chain_deleted":
+        # Gone is gone: the work was prepared against a chain that no longer exists,
+        # so there is no version conflict to resolve and nothing to retry against.
+        return _json({"error": reason,
+                      "message": outcome.get("message") or _REASONS["chain_deleted"]}, 404)
     status = 409 if reason in ("still_running", "protected", "no_video", "archived",
-                               "mode_required") else 400
+                               "mode_required", "tail_changed") else 400
     payload = {"error": reason or "refused",
                "message": outcome.get("message") or _REASONS.get(reason, "the request was refused")}
     if outcome.get("following"):
@@ -1423,6 +1515,8 @@ _REASONS = {
     "protected": "this chain needs review and cannot be changed in bulk",
     "archived": "this chain is archived; unarchive it before re-running",
     "mode_required": "segments after this one are finished; choose what to re-run",
+    "tail_changed": "this segment's tail was changed while the last request was running",
+    "chain_deleted": "this chain was deleted while the request was running",
 }
 
 

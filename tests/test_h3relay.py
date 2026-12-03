@@ -1578,6 +1578,295 @@ class DraftEditTests(ApiTests):
         self.assertEqual(self.body(response)["error"], "template_unknown")
 
 
+class ArtifactOwnershipTests(Scratch):
+    """Which file a record names, and whether deleting the record may take it.
+
+    The audit forced this one by hand: a record marked `temp` whose name also existed in
+    output was deleted, and the output file disappeared while the temp file stayed. The
+    save, the read and the delete each built their own path, and only the delete built it
+    from output/ alone.
+    """
+
+    def wire(self, record, index=1, **fields):
+        record["segs"][index - 1].update({"state": runner.SEG_DONE, **fields})
+        return record["segs"][index - 1]
+
+    def write(self, *parts):
+        path = os.path.join(*parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(b"v")
+        return path
+
+    def test_a_temp_result_is_removed_from_temp_and_leaves_output_alone(self):
+        case = self.case()
+        record = store.save(self.record(count=1))
+        case.records[record["chainId"]] = record
+        record["state"] = store.DONE
+        temp = os.path.join(os.path.dirname(self.out), "temp")
+        real = self.write(temp, "clip.mp4")
+        decoy = self.write(self.out, "clip.mp4")
+        self.wire(record, video="clip.mp4", videoName="clip.mp4", videoSubfolder="",
+                  videoType="temp")
+
+        outcome = case.forget(record["chainId"], True)
+
+        self.assertTrue(outcome["removed"])
+        self.assertEqual(outcome["files"], ["clip.mp4"])
+        self.assertFalse(os.path.exists(real), "the temp video was not removed")
+        self.assertTrue(os.path.exists(decoy), "an output file with the same name was deleted")
+
+    def test_a_record_that_names_no_type_keeps_its_file_and_says_why(self):
+        case = self.case()
+        record = store.save(self.record(count=1))
+        case.records[record["chainId"]] = record
+        record["state"] = store.DONE
+        # What a 1.2.0 record holds: a name relative to output/, and no type.
+        shell = self.write(self.out, "film.mp4")
+        self.wire(record, video="film.mp4")
+
+        outcome = case.forget(record["chainId"], True)
+
+        self.assertTrue(outcome["removed"], "the record itself should still be deletable")
+        self.assertEqual(outcome["files"], [])
+        self.assertEqual(outcome["skipped"], [{"file": "film.mp4", "reason": "type_not_recorded"}])
+        self.assertTrue(os.path.exists(shell), "a file of unknown ownership was removed")
+
+    def test_a_file_another_chain_still_names_is_kept(self):
+        case = self.case()
+        record = store.save(self.record("c1", count=1))
+        copy = store.save(self.record("c2", count=1))
+        case.records["c1"] = record
+        case.records["c2"] = copy
+        for item in (record, copy):
+            item["state"] = store.DONE
+            self.wire(item, video="film.mp4", videoName="film.mp4", videoSubfolder="",
+                      videoType="output")
+        shared = self.write(self.out, "film.mp4")
+
+        outcome = case.forget("c1", True)
+
+        self.assertTrue(outcome["removed"])
+        self.assertEqual(outcome["files"], [])
+        self.assertEqual(outcome["skipped"][0]["reason"], "shared")
+        self.assertEqual(outcome["skipped"][0]["chainId"], "c2")
+        self.assertTrue(os.path.exists(shared), "a video another chain points at was removed")
+
+    def test_a_missing_file_is_reported_not_ignored(self):
+        case = self.case()
+        record = store.save(self.record(count=1))
+        case.records[record["chainId"]] = record
+        record["state"] = store.DONE
+        self.wire(record, video="gone.mp4", videoName="gone.mp4", videoSubfolder="",
+                  videoType="output")
+
+        outcome = case.forget(record["chainId"], True)
+
+        self.assertEqual(outcome["files"], [])
+        self.assertEqual(outcome["skipped"], [{"file": "gone.mp4", "reason": "missing"}])
+
+
+class LegacyPlanMigrationTests(ApiTests):
+    """A 1.2.0 record answers two questions, and only one of them used to be asked."""
+
+    def legacy(self, prompt="p1"):
+        open(os.path.join(self.inp, "a.png"), "wb").close()
+        stored = self.record("c1", count=1)
+        stored["plan"] = [{"prompt": prompt, "params": {}, "references": ["a.png"],
+                           "seed": 1, "startImage": None, "graph": None}]
+        stored["planHash"] = self.api._legacy_digest(stored["plan"])
+        stored["planHashVersion"] = 1
+        store.save(stored)
+        self.patches.append(mock.patch.object(self.api.runner.RUNNER, "records",
+                                              {"c1": stored}))
+        self.patches.append(mock.patch.object(self.api.runner.RUNNER, "_loaded", True))
+        self.patches[-2].start()
+        self.patches[-1].start()
+        return stored
+
+    def submit(self, plan_body):
+        return asyncio.run(self.api.create_chain(self.Request({
+            "chainId": "c1", "templateId": "itv_h3_mobile_r2v", "segments": 1,
+            "plan": plan_body, "numbering": {"prefix": "pp"}})))
+
+    def test_the_same_plan_on_the_same_id_is_still_a_duplicate(self):
+        stored = self.legacy()
+        response = self.submit([{"prompt": "p1", "references": ["a.png"], "seed": 1}])
+        self.assertEqual(response.status, 200, response.text)
+        self.assertTrue(self.body(response)["duplicate"])
+        self.assertEqual(stored["planHashVersion"], self.api.PLAN_DIGEST_VERSION)
+
+    def test_a_rewritten_prompt_on_the_same_id_is_not_a_duplicate(self):
+        # The audit's forced case: same chain id, prompt changed, and the old branch
+        # answered 200 duplicate while the stored chain still held the first prompt.
+        stored = self.legacy("p1")
+        response = self.submit([{"prompt": "revised", "references": ["a.png"], "seed": 1}])
+        self.assertEqual(response.status, 409, response.text)
+        payload = self.body(response)
+        self.assertEqual(payload["error"], "duplicate_mismatch")
+        self.assertIn("prompt", payload["detail"])
+        self.assertEqual(stored["planHashVersion"], 1, "a refused plan must not be upgraded")
+
+    def test_a_different_seed_is_not_a_duplicate(self):
+        self.legacy("p1")
+        response = self.submit([{"prompt": "p1", "references": ["a.png"], "seed": 7}])
+        self.assertEqual(response.status, 409, response.text)
+        self.assertIn("seed", self.body(response)["detail"])
+
+    def test_a_callers_own_graph_cannot_be_proved_identical(self):
+        # 1.2.0 never recorded a graph, so a request that carries one cannot be compared.
+        # Checked on the comparison itself: a real graph would be refused by the graph
+        # precheck first, which is a different answer to a different question.
+        recorded = [{"prompt": "p1", "params": {}, "references": ["a.png"], "seed": 1,
+                     "startImage": None, "graph": None}]
+        incoming = [{"prompt": "p1", "params": {}, "references": ["a.png"], "seed": 1,
+                     "startImage": None, "graph": {"1": {"class_type": "LoadImage"}}}]
+        detail = self.api._legacy_plan_differs(recorded, incoming)
+        self.assertIn("rendered by this caller", detail)
+
+    def test_a_digest_that_does_not_match_its_own_plan_is_not_trusted(self):
+        stored = self.legacy("p1")
+        stored["planHash"] = "0" * 64
+        response = self.submit([{"prompt": "p1", "references": ["a.png"], "seed": 1}])
+        self.assertEqual(response.status, 409, response.text)
+        self.assertIn("its own plan", self.body(response)["detail"])
+
+    def test_an_upgrade_that_cannot_be_written_is_not_claimed(self):
+        stored = self.legacy("p1")
+        with mock.patch.object(store, "save", side_effect=OSError("read-only")):
+            response = self.submit([{"prompt": "p1", "references": ["a.png"], "seed": 1}])
+        self.assertEqual(response.status, 200, response.text)
+        self.assertTrue(self.body(response)["legacyHash"],
+                        "the answer claimed an upgrade the disk never took")
+        self.assertEqual(stored["planHashVersion"], 1)
+
+
+class WriteBoundaryTests(Scratch):
+    """Work that takes seconds must not write the record it started from."""
+
+    def video(self, name="film.mp4"):
+        path = os.path.join(self.out, name)
+        with open(path, "wb") as handle:
+            handle.write(b"v")
+        return path
+
+    def done(self, record, **fields):
+        record["state"] = store.DONE
+        record["segs"][0].update({"state": runner.SEG_DONE, "video": "film.mp4",
+                                  "videoName": "film.mp4", "videoSubfolder": "",
+                                  "videoType": "output", **fields})
+        return record
+
+    def test_a_check_that_ends_after_the_delete_does_not_recreate_the_record(self):
+        case = self.case()
+        record = self.done(store.save(self.record(count=1)))
+        case.records[record["chainId"]] = record
+        self.video()
+
+        planned = case.plan_verify(record["chainId"], 1, "video")
+        self.assertTrue(planned["ok"], planned)
+        case.forget(record["chainId"], True)
+
+        result = runner.integrity.check(planned["path"], "video")
+        outcome = case.commit_verify(record["chainId"], 1, "video", result)
+
+        self.assertFalse(outcome["ok"])
+        self.assertEqual(outcome["reason"], "chain_deleted")
+        self.assertFalse(os.path.exists(os.path.join(self.folder, "c1.json")),
+                         "the deleted chain came back from a late write")
+
+    def test_a_tail_copy_that_ends_after_the_delete_is_dropped(self):
+        case = self.case()
+        record = self.done(store.save(self.record(count=2)))
+        case.records[record["chainId"]] = record
+        os.makedirs(os.path.join(self.inp, "pics"), exist_ok=True)
+        with open(os.path.join(self.inp, "pics", "tail.png"), "wb") as handle:
+            # A one-pixel PNG the checker can actually read back.
+            handle.write(_PNG)
+        self.video()
+
+        prepared = case.plan_manual_tail(record["chainId"], 1, "pics/tail.png")
+        self.assertTrue(prepared["ok"], prepared)
+        case.forget(record["chainId"], True)
+
+        outcome = case.commit_manual_tail(record["chainId"], 1, prepared)
+
+        self.assertFalse(outcome["ok"])
+        self.assertEqual(outcome["reason"], "chain_deleted")
+        self.assertFalse(os.path.exists(os.path.join(self.folder, "c1.json")))
+
+    def test_a_tail_picked_meanwhile_is_not_overwritten(self):
+        case = self.case()
+        record = self.done(store.save(self.record(count=2)))
+        case.records[record["chainId"]] = record
+        with open(os.path.join(self.inp, "a.png"), "wb") as handle:
+            handle.write(_PNG)
+        with open(os.path.join(self.inp, "b.png"), "wb") as handle:
+            handle.write(_PNG)
+        self.video()
+
+        prepared = case.plan_manual_tail(record["chainId"], 1, "a.png")
+        self.assertTrue(prepared["ok"], prepared)
+        case.set_manual_tail(record["chainId"], 1, "b.png")
+        newer = record["segs"][0]["activeTailVersionId"]
+
+        outcome = case.commit_manual_tail(record["chainId"], 1, prepared)
+
+        self.assertFalse(outcome["ok"])
+        self.assertEqual(outcome["reason"], "tail_changed")
+        self.assertEqual(record["segs"][0]["activeTailVersionId"], newer,
+                         "the older picture overwrote the newer choice")
+
+    def test_two_writers_of_one_chain_do_not_share_a_temporary_file(self):
+        record = self.record(count=1)
+        seen = []
+        real = store.os.replace
+        with mock.patch.object(store.os, "replace",
+                               lambda source, target: (seen.append(source), real(source, target))):
+            store.save(record)
+            store.save(record)
+        self.assertEqual(len(seen), 2)
+        self.assertNotEqual(seen[0], seen[1], "both writes used one temporary name")
+        self.assertFalse(any(os.path.exists(name) for name in seen),
+                         "a temporary file was left behind")
+
+
+class ProbeIsolationTests(Scratch):
+    """Two extractions must not measure each other's sample frame."""
+
+    def test_each_extraction_gets_its_own_probe_file(self):
+        from h3relay import frame
+        self.assertNotEqual(frame._scratch(), frame._scratch())
+
+    def test_the_probe_file_is_removed_when_the_extraction_ends(self):
+        from h3relay import frame
+        video = os.path.join(self.out, "v.mp4")
+        with open(video, "wb") as handle:
+            handle.write(b"v")
+        written = []
+
+        def grab(source, position, target, extra=()):
+            written.append(target)
+            with open(target, "wb") as handle:
+                handle.write(b"x")
+            return True
+
+        with mock.patch.object(frame, "duration_seconds", lambda path: 10.0), \
+                mock.patch.object(frame, "_grab", grab), \
+                mock.patch.object(frame, "_average_brightness", lambda path: 40.0), \
+                mock.patch.object(runner.config, "BASE_DIR", self.folder):
+            frame.extract_tail(video, os.path.join(self.out, "tail.png"))
+
+        probe = written[0]
+        self.assertNotEqual(probe, os.path.join(self.out, "tail.png"))
+        self.assertFalse(os.path.exists(probe), "the probe frame was left on disk")
+
+
+_PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02"
+        b"\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01"
+        b"\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82")
+
+
 if __name__ == "__main__":
     unittest.main()
 

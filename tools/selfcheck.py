@@ -113,15 +113,36 @@ def check_numbering() -> None:
     expect(graph.segment_prefix({"auto": True, "prefix": "a/b c"}, 1) == "a_b_c_01", "numbering sanitized")
 
 
+def function_body(text: str, name: str) -> str:
+    """The source of one function, from its `def` to the next top-level `def`."""
+    start = text.find("def %s(" % name)
+    if start < 0:
+        return ""
+    end = text.find("\ndef ", start + 1)
+    return text[start:] if end < 0 else text[start:end]
+
+
 def check_no_deletion() -> None:
-    """Nothing removes a file except the two doors the user opens himself.
+    """Nothing removes a file except the doors this plugin owns.
 
     A chain's record and its videos are the only copy of what happened; the plugin may
     not clear either on its own. `store.delete` is the record door, `Runner.forget` the
     single place a video can go, and both only run from a `DELETE` the user asked for.
+
+    Two more are allowed and both are narrower than that:
+      - `store.save` unlinks the temporary file it has just written, when the write
+        failed — a file this process created a line earlier and never published.
+      - `frame._drop` unlinks the probe picture one extraction wrote, and it refuses
+        any path outside the plugin's own `.probe` folder. Every extraction used to
+        share one probe name, so a manual re-extract of one chain could decide where
+        to cut from another chain's video.
     """
     banned = re.compile(r"\bos\.remove\b|\bos\.unlink\b|\bshutil\.rmtree\b|\bos\.rmdir\b")
-    allowed = {"store.py": ("def delete(", 1), "runner.py": ("def forget(", 1)}
+    allowed = {
+        "store.py": ("def delete(", 2, None),
+        "runner.py": ("def forget(", 1, None),
+        "frame.py": ("def _drop(", 2, "def _drop("),
+    }
     for root, _dirs, files in os.walk(PLUGIN):
         if "tools" in root or "tests" in root:
             continue
@@ -137,9 +158,14 @@ def check_no_deletion() -> None:
             if name not in allowed:
                 expect(False, "deletion call in %s: %s" % (name, matches[0]))
                 continue
-            door, count = allowed[name]
+            door, count, guarded = allowed[name]
             expect(len(matches) == count and door in text,
                    "%s has %d deletion calls but no single %r door" % (name, len(matches), door))
+            if guarded == "def _drop(":
+                # The guard has to be inside the function that deletes, not merely
+                # somewhere in the file: that is what keeps a video path out of reach.
+                expect("_probe_dir()" in function_body(text, "_drop"),
+                       "frame._drop removes a file without checking it is a probe")
 
 
 def check_panel() -> None:
