@@ -214,6 +214,15 @@ def check_panel() -> None:
     # A slow /info must not discard a list that already arrived: that looked like a delete.
     expect("Promise.allSettled" in panel and "Promise.all(" not in panel,
            "the panel still throws one answer away when the other misses")
+    # Clearing wipes every record on the server, and it used to happen on one click: a slip
+    # of the finger left twenty finished chains gone with nothing to undo. The button must
+    # ask first, say how many go, and say what is kept.
+    expect("askClean" in panel and "h3r-ask" in panel,
+           "clearing still runs on a single click with no confirmation")
+    expect("取消" in panel and "清理 " in panel,
+           "the clear confirmation does not name the count and offer a way out")
+    expect("视频" in panel and "保留" in panel,
+           "the clear confirmation does not say what stays behind")
 
 
 def check_no_token() -> None:

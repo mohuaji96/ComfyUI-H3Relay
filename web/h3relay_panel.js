@@ -223,6 +223,22 @@ const CSS = `
     overflow: hidden;
 }
 .h3r-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+/* The clean sweep asks first: same box as a card, but drawn to be read before it is pressed. */
+.h3r-ask {
+    border: 1px solid #6b3a37;
+    border-radius: 8px;
+    background: var(--comfy-input-bg, #242424);
+    padding: 8px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    flex: 0 0 auto;
+}
+.h3r-ask-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: #e0776f;
+}
 .h3r-fold {
     display: flex; align-items: center; gap: 4px;
     color: var(--descrip-text, #8a8a8a);
@@ -361,6 +377,9 @@ class RelayPanel {
         this.details = new Map();
         this.pendingStop = new Map();
         this.pendingDelete = new Map();
+        // 清理一次会删掉一批记录，和删除一样必须先问一句：误点一次就全没了，
+        // 手机上那二十条任务只剩一张连不上的卡片。
+        this.cleanAsk = null;
         // Set only when the server refused a retry because the range is ambiguous.
         this.modeAsk = null;
         // Off by default: an archived chain is kept, not shown. The toggle is the only
@@ -561,18 +580,56 @@ class RelayPanel {
     }
 
     /**
-     * Clears what is already over in one request. The server refuses every protected
-     * record by itself, so a chain waiting on a person cannot be swept away by a button
-     * whose filter drifted out of date.
+     * What the sweep would take right now.
+     *
+     * The same filter the server applies: only chains that already ended on their own,
+     * never one waiting on a person and never one whose record could not be written.
      */
-    async cleanFinished() {
-        const candidates = this.chains
+    cleanCandidates() {
+        return this.chains
             .filter((record) => !record.archived)
             .filter((record) => record.state === "done" || record.state === "failed"
                 || record.state === "stopped")
             .filter((record) => !record.needsReview && !record.storageFailed
                 && !record.cancelRequested && record.state !== "unknown")
             .map((record) => record.chainId);
+    }
+
+    /**
+     * 清理的第一下只摆出问题，不删任何东西。
+     *
+     * 这个按钮就在「刷新」旁边，误点一次就把二十条记录全清了，手机那边每一条都
+     * 变成「服务器上已经没有这条链」。所以先说要删几条、删的是什么、什么会留下，
+     * 五秒没人点就自己收回去。
+     */
+    askClean() {
+        const ids = this.cleanCandidates();
+        if (!ids.length) {
+            this.cleanAsk = null;
+            this.failure = "";
+            this.notice = "没有可清理的记录";
+            this.paint();
+            return;
+        }
+        const at = Date.now();
+        this.cleanAsk = { ids, at };
+        this.paint();
+        setTimeout(() => {
+            if (this.cleanAsk && this.cleanAsk.at === at) {
+                this.cleanAsk = null;
+                this.paint();
+            }
+        }, 8000);
+    }
+
+    /**
+     * Clears what is already over in one request. The server refuses every protected
+     * record by itself, so a chain waiting on a person cannot be swept away by a button
+     * whose filter drifted out of date.
+     */
+    async cleanFinished() {
+        const candidates = this.cleanAsk ? this.cleanAsk.ids : this.cleanCandidates();
+        this.cleanAsk = null;
         if (!candidates.length) {
             this.failure = "";
             this.notice = "没有可清理的记录";
@@ -685,6 +742,29 @@ class RelayPanel {
         if (!this.root) return;
         this.root.replaceChildren();
         this.root.append(this.buildBar());
+        const ask = this.cleanAsk;
+        if (ask) {
+            const box = el("div", "h3r-ask");
+            box.append(el("div", "h3r-ask-title", `清理 ${ask.ids.length} 条已结束的记录？`));
+            box.append(el("div", "h3r-hint",
+                "只删服务器上的任务记录，视频文件留在输出目录里，不受影响。"));
+            box.append(el("div", "h3r-hint",
+                "正在生成、排队、等人工确认、写入失败的记录不在这次清理里，会全部保留。"));
+            box.append(el("div", "h3r-hint",
+                "清掉之后，手机上那几条任务会变成「服务器上已经没有这条链」，只剩复制和重新提交。"));
+            const row = el("div", "h3r-actions");
+            const go = el("button", "h3r-btn danger", `清理 ${ask.ids.length} 条`);
+            go.onclick = () => this.cleanFinished();
+            row.append(go);
+            const back = el("button", "h3r-btn", "取消");
+            back.onclick = () => {
+                this.cleanAsk = null;
+                this.paint();
+            };
+            row.append(back);
+            box.append(row);
+            this.root.append(box);
+        }
         if (this.failure) {
             // Amber while it is still just one missed read, red once it keeps missing.
             const severe = this.streak >= STREAK_BAD;
@@ -749,9 +829,9 @@ class RelayPanel {
         refresh.onclick = () => this.load();
         refresh.disabled = this.busy;
         bar.append(refresh);
-        const clean = el("button", "h3r-btn", "清理");
-        clean.title = "删除已完成、失败、已停止的记录；视频不受影响";
-        clean.onclick = () => this.cleanFinished();
+        const clean = el("button", `h3r-btn${this.cleanAsk ? " danger" : ""}`, "清理");
+        clean.title = "删除已完成、失败、已停止的记录；会先确认一次，视频不受影响";
+        clean.onclick = () => this.askClean();
         clean.disabled = this.busy;
         bar.append(clean);
         const archived = el("button", `h3r-btn${this.showArchived ? " on" : ""}`,
