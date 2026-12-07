@@ -414,6 +414,15 @@ async def create_chain(request):
     if problem:
         return _bad("bad_policy", problem)
 
+    # The phone's WebSocket id. ComfyUI sends every per-prompt event — including the
+    # preview node's frames — only to the socket named here, so a chain submitted under
+    # the plugin's own name runs with nobody watching. Optional: an older phone sends
+    # none and gets exactly the old behaviour.
+    notify_client = body.get("notifyClientId")
+    if notify_client is not None and not isinstance(notify_client, str):
+        return _bad("bad_notify_client", "notifyClientId must be a string")
+    notify_client = (notify_client or "").strip()[:256] or None
+
     numbering = body.get("numbering") or {}
     if not isinstance(numbering, dict):
         return _bad("bad_numbering", "numbering must be an object")
@@ -546,6 +555,18 @@ async def create_chain(request):
                           "legacyHash": legacy,
                           "project": store._chain_name(existing),
                           "segments": existing.get("segments") or 0}, 409)
+        # Same chain, possibly a new socket id: the app may have been reinstalled, or its
+        # id regenerated for this server. Frames follow the newest request; keeping the
+        # old one would send them to a socket nobody is on any more.
+        if notify_client and existing.get("notifyClientId") != notify_client:
+            previous_client = existing.get("notifyClientId")
+            existing["notifyClientId"] = notify_client
+            try:
+                runner.RUNNER.require(existing)
+            except runner.StorageUnavailable:
+                # Not on disk means not changed: memory must not claim an id the record
+                # would lose on the next restart.
+                existing["notifyClientId"] = previous_client
         return _json({"accepted": True, "chainId": chain_id, "duplicate": True,
                       "legacyHash": legacy,
                       "templates": existing.get("templateHash") or "",
@@ -626,6 +647,7 @@ async def create_chain(request):
     record = store.new_record(
         chain_id, template_id, expected, steps, numbering, policy,
     )
+    record["notifyClientId"] = notify_client
     record["planHash"] = digest
     record["planHashVersion"] = PLAN_DIGEST_VERSION
     try:

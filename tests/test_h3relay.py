@@ -289,7 +289,7 @@ class FailClosedTests(Scratch):
         case.records[record["chainId"]] = record
         cancelled = []
 
-        async def fake_submit(prompt, prompt_id=None):
+        async def fake_submit(prompt, prompt_id=None, client_id=None):
             return prompt_id
 
         real_save = store.save
@@ -794,7 +794,7 @@ class RestartJudgementTests(Scratch):
                                   "receipted": True})
         submitted = []
 
-        async def fake_submit(prompt, prompt_id):
+        async def fake_submit(prompt, prompt_id, client_id=None):
             submitted.append(prompt_id)
             raise runner.SubmitError("stop here")
 
@@ -1978,6 +1978,105 @@ class ProbeIsolationTests(Scratch):
         probe = written[0]
         self.assertNotEqual(probe, os.path.join(self.out, "tail.png"))
         self.assertFalse(os.path.exists(probe), "the probe frame was left on disk")
+
+
+class NotifyClientTests(ApiTests):
+    """Who the server is told to send a segment's events to.
+
+    ComfyUI addresses `execution_start`, `executing`, `progress`, `executed`,
+    `execution_error` and the preview node's frames to the socket named in
+    `extra_data["client_id"]`, and drops them when no socket carries that id
+    (`server.send_json`). A chain submitted under the plugin's own name is
+    therefore invisible: the phone watched a percentage that never moved and
+    never saw a picture, for sixteen minutes at a time.
+    """
+
+    def submit_extra(self, client_id):
+        captured = {}
+
+        class Queue:
+            def put(self, item):
+                captured["item"] = item
+
+        class Server:
+            number = 7
+            prompt_queue = Queue()
+
+        execution = mock.Mock()
+        execution.validate_prompt = mock.AsyncMock(return_value=(True, None, ["1"]))
+        with mock.patch.dict(sys.modules, {"execution": execution}), \
+                mock.patch.object(runner, "_server", lambda: Server()):
+            asyncio.run(runner.submit({"1": {"class_type": "X"}}, "p-1", client_id))
+        return captured["item"][3]
+
+    def test_a_segment_goes_to_the_queue_under_the_phone_s_socket(self):
+        extra = self.submit_extra("comfychair_android_abc")
+        self.assertEqual(extra["client_id"], "comfychair_android_abc")
+
+    def test_a_caller_that_says_nothing_keeps_the_old_name(self):
+        # No socket carries this id, so this is the silent case — but it is what a
+        # 1.3.12 phone asks for, and changing it would be inventing an id.
+        extra = self.submit_extra(None)
+        self.assertEqual(extra["client_id"], runner.RELAY_FALLBACK_CLIENT)
+
+    def chain_body(self, **extra):
+        open(os.path.join(self.inp, "a.png"), "wb").close()
+        body = {
+            "chainId": "c1", "templateId": "itv_h3_mobile_r2v", "segments": 1,
+            "plan": [{"prompt": "p1", "references": ["a.png"], "seed": 1}],
+            "numbering": {"prefix": "pp"},
+        }
+        body.update(extra)
+        return body
+
+    def test_the_notified_socket_is_written_down_with_the_chain(self):
+        patches = [mock.patch.object(self.api.runner.RUNNER, "records", {}),
+                   mock.patch.object(self.api.runner.RUNNER, "_loaded", True),
+                   mock.patch.object(self.api.runner.RUNNER, "ensure_started", lambda: None)]
+        for patch in patches:
+            patch.start()
+        try:
+            response = asyncio.run(self.api.create_chain(
+                self.Request(self.chain_body(notifyClientId="comfychair_android_abc"))))
+            self.assertEqual(response.status, 200, response.text)
+            stored = self.api.runner.RUNNER.records.get("c1")
+            self.assertEqual(stored["notifyClientId"], "comfychair_android_abc")
+        finally:
+            for patch in reversed(patches):
+                patch.stop()
+
+    def test_a_notified_socket_that_is_not_a_string_is_refused(self):
+        response = asyncio.run(self.api.create_chain(
+            self.Request(self.chain_body(notifyClientId={"id": "x"}))))
+        self.assertEqual(response.status, 400)
+        self.assertEqual(self.body(response)["error"], "bad_notify_client")
+
+    def test_the_same_chain_from_a_new_socket_follows_the_newest_id(self):
+        # An app reinstall regenerates the id. The stored chain is still this chain,
+        # but frames sent to the old socket reach nobody.
+        stored = self.record("c1", count=1)
+        stored["plan"] = [{"prompt": "p1", "params": {}, "references": ["a.png"],
+                           "seed": 1, "startImage": None, "graph": None}]
+        stored["numbering"] = {"prefix": "pp"}
+        stored["policy"] = {}
+        stored["notifyClientId"] = "old-socket"
+        stored["planHash"] = self.api._plan_digest(
+            "itv_h3_mobile_r2v", "", stored["plan"], stored["numbering"], stored["policy"])
+        stored["planHashVersion"] = self.api.PLAN_DIGEST_VERSION
+        patches = [mock.patch.object(self.api.runner.RUNNER, "records", {"c1": stored}),
+                   mock.patch.object(self.api.runner.RUNNER, "_loaded", True),
+                   mock.patch.object(self.api.runner.RUNNER, "ensure_started", lambda: None)]
+        for patch in patches:
+            patch.start()
+        try:
+            response = asyncio.run(self.api.create_chain(
+                self.Request(self.chain_body(notifyClientId="new-socket"))))
+            self.assertEqual(response.status, 200, response.text)
+            self.assertTrue(self.body(response)["duplicate"])
+            self.assertEqual(stored["notifyClientId"], "new-socket")
+        finally:
+            for patch in reversed(patches):
+                patch.stop()
 
 
 _PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02"

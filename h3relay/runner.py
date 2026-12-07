@@ -83,6 +83,14 @@ RETRY_MODES = ("target_only", "target_and_following")
 # a reason that has nothing to do with the user's request.
 SEED_MAX = 1_125_899_906_842_624
 
+# Who a chain's per-prompt events are addressed to when the phone did not say.
+# ComfyUI routes `execution_start`, `executing`, `progress`, `executed`,
+# `execution_error` and the preview node's frames to the socket named by
+# `extra_data["client_id"]` and drops them when no socket carries that id
+# (`server.send_json`: `elif sid in self.sockets`). A hard-coded id with no socket
+# behind it is why a chain ran for sixteen minutes with nothing on the phone.
+RELAY_FALLBACK_CLIENT = "h3relay"
+
 # History / queue answers. `unknown` is a real answer and must never be folded into
 # either of the others.
 FOUND = "found"
@@ -413,7 +421,8 @@ def _folders(root: str):
             yield path
 
 
-async def submit(prompt: dict, prompt_id: str | None = None) -> str:
+async def submit(prompt: dict, prompt_id: str | None = None,
+                 client_id: str | None = None) -> str:
     """Hand one segment to ComfyUI's own queue, exactly as its /prompt route does.
 
     The id can be decided by the caller so it can be written down *before* the queue
@@ -430,7 +439,11 @@ async def submit(prompt: dict, prompt_id: str | None = None) -> str:
     if not valid[0]:
         detail = json.dumps(valid[1], ensure_ascii=False)[:800]
         raise SubmitError(detail or "the server rejected the graph")
-    extra = {"client_id": "h3relay", "create_time": int(time.time() * 1000)}
+    # Whose socket the events for this prompt go to. The phone sends its own WebSocket
+    # id with the chain (`notifyClientId`); using it is what lets the phone see this
+    # segment's progress, its executing row and the preview node's frames at all.
+    extra = {"client_id": (client_id or RELAY_FALLBACK_CLIENT),
+             "create_time": int(time.time() * 1000)}
     number = server.number
     server.number += 1
     server.prompt_queue.put((number, prompt_id, prompt, extra, valid[2], {}))
@@ -1024,7 +1037,8 @@ class Runner:
                         self._protect(record, "the segment could not be recorded before "
                                               "submission, so nothing was sent (%s)" % error)
                         return
-                    handed = await self._submit_once(prompt, prompt_id)
+                    handed = await self._submit_once(
+                        prompt, prompt_id, record.get("notifyClientId"))
                     if not self._adopt(record, seg, handed):
                         return
                 elif seg.get("state") != SEG_RUNNING:
@@ -1152,12 +1166,13 @@ class Runner:
         self._save(record)
         return True
 
-    async def _submit_once(self, prompt: dict, prompt_id: str) -> str:
+    async def _submit_once(self, prompt: dict, prompt_id: str,
+                           client_id: str | None = None) -> str:
         """Hands one graph to the queue with nothing else submitting at the same time."""
         if self._submit_lock is None:
             self._submit_lock = asyncio.Lock()
         async with self._submit_lock:
-            return await submit(prompt, prompt_id)
+            return await submit(prompt, prompt_id, client_id)
 
     def _resolve_restart(self, record: dict, seg: dict) -> str:
         """"submit" / "wait" / "resubmit" / "unknown" for an inherited prompt id.

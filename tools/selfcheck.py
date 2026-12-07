@@ -710,6 +710,29 @@ def check_13_features() -> None:
            "the event stream has no publish/last_seq pair")
 
 
+def check_notify_client() -> None:
+    """The chain's events go to the socket that asked for them, or to nobody.
+
+    ComfyUI addresses every per-prompt event to `extra_data["client_id"]` and drops
+    it when no socket carries that id. Submitting under a fixed name is therefore
+    invisible to the phone; the wiring below is the whole reason it can see a chain
+    at all, and it is one deleted keyword away from regressing silently.
+    """
+    import inspect
+
+    from h3relay import api, runner
+
+    parameters = inspect.signature(runner.submit).parameters
+    expect("client_id" in parameters, "runner.submit no longer takes the socket to notify")
+    expect(runner.RELAY_FALLBACK_CLIENT, "no fallback client name for an older phone")
+    source = inspect.getsource(api.create_chain)
+    expect("notifyClientId" in source, "the chain body's notifyClientId is not read any more")
+    expect("client_id" in inspect.signature(runner.Runner._submit_once).parameters,
+           "the runner no longer carries the notified socket as far as submit()")
+    expect("notifyClientId" in inspect.getsource(runner.Runner._run),
+           "the runner stopped reading the chain's notified socket")
+
+
 def _mkdir(path: str) -> str:
     os.makedirs(path, exist_ok=True)
     return path
@@ -746,6 +769,9 @@ def main() -> int:
 
     print("routes")
     check_routes()
+
+    print("notify client")
+    check_notify_client()
 
     print("1.3.0 features")
     check_13_features()
