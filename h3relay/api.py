@@ -676,11 +676,15 @@ def _unique_prefix(raw: str) -> str:
     base = graph.sanitize(raw) or "h3"
     if base not in taken:
         return base
-    for index in range(2, 1000):
+    # No upper bound: a cap that ran out used to fall back to the bare `base`, which is
+    # already taken — two chains would share one name and overwrite each other's files.
+    # `taken` is finite, so this loop always terminates.
+    index = 2
+    while True:
         candidate = "%s-%d" % (base, index)
         if candidate not in taken:
             return candidate
-    return base
+        index += 1
 
 
 def _position(chain_id: str) -> int:
@@ -871,6 +875,7 @@ async def chain_delete(request):
     # either gone or still there with a reason. A phone that shows only "deleted" hides
     # the videos a locked file kept on disk.
     return _json({"chainId": chain_id, "removed": True, "files": files, "skipped": skipped,
+                  "tailsRemoved": outcome.get("tailsRemoved", 0),
                   "outputsRemoved": len(files), "outputsKept": len(skipped)})
 
 

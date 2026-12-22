@@ -2165,12 +2165,59 @@ class Runner:
                     return other_id
         return None
 
+    def _tail_folder(self, chain_id: str) -> str | None:
+        """This chain's own folder under `input/h3_tails/`, fully resolved, or None."""
+        folder = config.input_dir()
+        if not folder or not chain_id:
+            return None
+        parent = os.path.realpath(os.path.join(folder, tails.TAILS_DIR))
+        root = os.path.realpath(os.path.join(parent, chain_id))
+        if os.path.dirname(root) != parent or os.path.basename(root) != chain_id:
+            return None
+        return root
+
+    def _tail_holder(self, chain_id: str, root: str) -> str | None:
+        """The other chain whose record still names a picture inside `root`.
+
+        Tails are per-chain, but a branch draft points back at its parent's tail
+        (`branchStart.tail`), and a copied record may keep the original's version list.
+        Removing the folder under one of those would leave a chain that cannot start.
+        """
+        self.load()
+        prefix = root + os.sep
+        for other_id, other in self.records.items():
+            if other_id == chain_id:
+                continue
+            names = []
+            start = other.get("branchStart")
+            if isinstance(start, dict) and start.get("tail"):
+                names.append(start["tail"])
+            for seg in other.get("segs") or []:
+                for version in seg.get("tailVersions") or []:
+                    if version.get("file"):
+                        names.append(version["file"])
+                if seg.get("tailFile"):
+                    names.append(seg["tailFile"])
+                tail = seg.get("tail")
+                if isinstance(tail, dict) and tail.get("path"):
+                    names.append(tail["path"])
+            for name in names:
+                if not isinstance(name, str) or not name:
+                    continue
+                resolved = os.path.realpath(os.path.join(config.input_dir() or "",
+                                                         name.replace("\\", "/")))
+                if resolved.startswith(prefix) or resolved == root:
+                    return other_id
+        return None
+
     def forget(self, chain_id: str, delete_outputs: bool = False) -> dict:
         """Deletes one record the user asked to delete; never anything else by accident.
 
         Refused while the chain is running or still in ComfyUI's queue: the file is the
-        only place that says what is on the card. Videos and tails are kept unless the
-        caller explicitly asked for them.
+        only place that says what is on the card. Videos are kept unless the caller
+        explicitly asked for them; with `delete_outputs` the chain's own tail pictures
+        (`input/h3_tails/<chain>/`, never shown anywhere else) go too, unless another
+        chain still points at them. The number of tail pictures removed is `tailsRemoved`.
 
         Each file is resolved through [artifact_path] — the same function the record was
         written with — and is only removed when the record states both the type and the
@@ -2211,15 +2258,34 @@ class Runner:
                     removed.append(label)
                 except OSError as error:
                     skipped.append({"file": label, "reason": "in_use", "message": str(error)})
+        tails_removed = 0
+        if delete_outputs:
+            # The chain's own tail pictures: only ever written under input/h3_tails/<id>/
+            # and named after this chain, so the folder goes with the chain — unless a
+            # branch draft or a copied record still points inside it.
+            root = self._tail_folder(chain_id)
+            if root and os.path.isdir(root):
+                holder = self._tail_holder(chain_id, root)
+                if holder:
+                    skipped.append({"file": "%s/%s" % (tails.TAILS_DIR, chain_id),
+                                    "reason": "shared", "chainId": holder})
+                else:
+                    count = sum(len(files) for _base, _dirs, files in os.walk(root))
+                    try:
+                        shutil.rmtree(root)
+                        tails_removed = count
+                    except OSError:
+                        tails_removed = 0
         try:
             store.delete(chain_id)
         except OSError as error:
             # Whatever was already unlinked stays unlinked. Reporting "nothing happened"
             # would leave the caller unable to find out which files are gone.
             return {"removed": False, "reason": "could_not_delete", "message": str(error),
-                    "files": removed, "skipped": skipped}
+                    "files": removed, "skipped": skipped, "tailsRemoved": tails_removed}
         self.records.pop(chain_id, None)
-        return {"removed": True, "files": removed, "skipped": skipped}
+        return {"removed": True, "files": removed, "skipped": skipped,
+                "tailsRemoved": tails_removed}
 
 
 RUNNER = Runner()

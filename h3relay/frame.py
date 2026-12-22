@@ -36,10 +36,82 @@ class FrameError(RuntimeError):
         self.code = code
 
 
+def _plugin_root() -> str:
+    """The ComfyUI-H3Relay folder itself (h3relay/ sits inside it)."""
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _comfy_root() -> str:
+    """ComfyUI's own folder: folder_paths knows it, otherwise walk up from the plugin."""
+    try:
+        import folder_paths  # type: ignore
+        base = getattr(folder_paths, "base_path", "") or ""
+        if base:
+            return base
+    except Exception:
+        pass
+    return os.path.dirname(os.path.dirname(_plugin_root()))
+
+
+def _tool_folders() -> list[str]:
+    """Folders a portable install keeps ffmpeg in when it is not on PATH.
+
+    The Windows portable (and the Aki build) ships an embedded Python next to the
+    ComfyUI folder and puts ffmpeg either in `ffmpeg/bin`, inside `python_embeded`, or
+    leaves it to a pip package such as `imageio-ffmpeg`. None of those are on PATH, so
+    `shutil.which` alone left tail cutting broken on exactly those machines.
+    """
+    root = _comfy_root()
+    parent = os.path.dirname(root)
+    return [
+        _plugin_root(),
+        os.path.join(root, "ffmpeg", "bin"),
+        os.path.join(root, "ffmpeg"),
+        os.path.join(root, "bin"),
+        os.path.join(root, "python_embeded"),
+        os.path.join(root, "python_embeded", "Scripts"),
+        os.path.join(root, "python_embeded", "Library", "bin"),
+        os.path.join(parent, "ffmpeg", "bin"),
+        os.path.join(parent, "ffmpeg"),
+        os.path.join(parent, "ffmpeg", "bin", "ffmpeg"),
+    ]
+
+
+def find_tool(name: str) -> str:
+    """Absolute path of ffmpeg/ffprobe, or "" when this machine has neither.
+
+    Order: PATH, an explicit `H3RELAY_FFMPEG` / `H3RELAY_FFPROBE` override, the bundled
+    folders, then `imageio_ffmpeg`'s own copy for ffmpeg.
+    """
+    found = shutil.which(name)
+    if found:
+        return found
+    exe = name + ".exe" if os.name == "nt" else name
+    override = (os.environ.get("H3RELAY_" + name.upper()) or "").strip()
+    candidates = [override] if override else []
+    candidates += [os.path.join(folder, exe) for folder in _tool_folders()]
+    for candidate in candidates:
+        try:
+            if candidate and os.path.isfile(candidate):
+                return candidate
+        except OSError:
+            continue
+    if name == "ffmpeg":
+        try:
+            import imageio_ffmpeg  # type: ignore
+            bundled = imageio_ffmpeg.get_ffmpeg_exe()
+            if bundled and os.path.isfile(bundled):
+                return bundled
+        except Exception:
+            pass
+    return ""
+
+
 def ffmpeg() -> str:
-    found = shutil.which("ffmpeg")
+    found = find_tool("ffmpeg")
     if not found:
-        raise FrameError("ffmpeg was not found on PATH", "ffmpeg_missing")
+        raise FrameError("ffmpeg was not found on PATH or in the usual bundled folders",
+                         "ffmpeg_missing")
     return found
 
 
@@ -59,7 +131,7 @@ def _run(command: list[str], timeout: int, stage: str, text: bool = True):
 def duration_seconds(path: str) -> float:
     """Length of the clip, read from ffmpeg's own report (ffprobe is not always shipped)."""
     binary = ffmpeg()
-    probe = shutil.which("ffprobe")
+    probe = find_tool("ffprobe")
     if probe:
         result = _run([probe, "-v", "error", "-show_entries", "format=duration",
                        "-of", "default=noprint_wrappers=1:nokey=1", path],
@@ -95,8 +167,25 @@ def _grab(path: str, position: float, out: str, extra: list[str] | None = None) 
     return result.returncode == 0 and os.path.exists(out)
 
 
+_GREY_SAMPLE = ["-vf", "scale=%d:%d,format=gray" % (SAMPLE, SAMPLE), "-f", "rawvideo"]
+
+
 def _average_brightness(path: str) -> float:
-    """Mean of an intentionally tiny grey copy: enough to spot a fade-out to black."""
+    """Mean of an intentionally tiny grey copy: enough to spot a fade-out to black.
+
+    A `.gray` sample written by the probe (`_grab(..., _GREY_SAMPLE)`) is already
+    16×16 raw grey bytes: summing them here saves a second ffmpeg start per candidate
+    position. Older PNG samples still go through ffmpeg as before.
+    """
+    if path.endswith(".gray"):
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read(SAMPLE * SAMPLE)
+        except OSError:
+            return -1.0
+        if not data:
+            return -1.0
+        return sum(data) / float(len(data))
     binary = ffmpeg()
     command = [
         binary, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", path,
@@ -130,7 +219,7 @@ def _scratch() -> str:
 
     The caller removes it when it is done with it, so nothing accumulates.
     """
-    return os.path.join(_probe_dir(), "%d-%d.png" % (os.getpid(), next(_PROBE_SEQUENCE)))
+    return os.path.join(_probe_dir(), "%d-%d.gray" % (os.getpid(), next(_PROBE_SEQUENCE)))
 
 
 def _drop(path: str) -> None:
@@ -163,7 +252,9 @@ def extract_tail(video: str, out_png: str, backoffs=BACKOFF_MS, max_edge: int = 
         average = -1.0
         for back in backoffs:
             position = max(0.0, length - float(back) / 1000.0)
-            if not _grab(video, position, work):
+            # One ffmpeg start per candidate: it writes the tiny grey sample itself,
+            # instead of cutting a full frame and measuring it with a second process.
+            if not _grab(video, position, work, _GREY_SAMPLE):
                 continue
             average = _average_brightness(work)
             if average < 0:

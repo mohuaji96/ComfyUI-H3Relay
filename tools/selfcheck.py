@@ -136,11 +136,15 @@ def check_no_deletion() -> None:
         any path outside the plugin's own `.probe` folder. Every extraction used to
         share one probe name, so a manual re-extract of one chain could decide where
         to cut from another chain's video.
+
+    `Runner.forget` also removes the chain's own tail folder (`input/h3_tails/<id>/`)
+    when the caller asked for the outputs to go; it is reached only through
+    `_tail_folder`, which pins the path to that one folder under the input directory.
     """
     banned = re.compile(r"\bos\.remove\b|\bos\.unlink\b|\bshutil\.rmtree\b|\bos\.rmdir\b")
     allowed = {
         "store.py": ("def delete(", 2, None),
-        "runner.py": ("def forget(", 1, None),
+        "runner.py": ("def forget(", 2, None),
         "frame.py": ("def _drop(", 2, "def _drop("),
     }
     for root, _dirs, files in os.walk(PLUGIN):
@@ -166,6 +170,10 @@ def check_no_deletion() -> None:
                 # somewhere in the file: that is what keeps a video path out of reach.
                 expect("_probe_dir()" in function_body(text, "_drop"),
                        "frame._drop removes a file without checking it is a probe")
+            if name == "runner.py":
+                forget = function_body(text, "forget")
+                expect("shutil.rmtree(" in forget and "_tail_folder(" in forget,
+                       "runner.py deletes something other than its videos and own tail folder")
 
 
 def check_panel() -> None:

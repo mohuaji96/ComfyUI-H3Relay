@@ -10,9 +10,10 @@ ffprobe.
 import json
 import os
 import re
-import shutil
 import subprocess
 import time
+
+from . import frame
 
 PROBE_TIMEOUT = 90
 STATUSES = ("valid", "invalid", "unknown")
@@ -21,11 +22,11 @@ _FFMPEG_TIME = re.compile(r"Duration: (\d+):(\d+):(\d+\.\d+)")
 
 
 def tools() -> dict:
-    return {"ffmpeg": shutil.which("ffmpeg") or "", "ffprobe": shutil.which("ffprobe") or ""}
+    return {"ffmpeg": frame.find_tool("ffmpeg"), "ffprobe": frame.find_tool("ffprobe")}
 
 
 def _probe_ffprobe(path: str) -> tuple[dict | None, str | None]:
-    binary = shutil.which("ffprobe")
+    binary = frame.find_tool("ffprobe")
     if not binary:
         return None, "no_ffprobe"
     command = [binary, "-v", "error", "-print_format", "json",
@@ -48,7 +49,7 @@ def _probe_ffprobe(path: str) -> tuple[dict | None, str | None]:
 
 def _probe_ffmpeg(path: str) -> tuple[dict | None, str | None]:
     """ComfyUI does not always ship ffprobe; ffmpeg's own report says the same thing."""
-    binary = shutil.which("ffmpeg")
+    binary = frame.find_tool("ffmpeg")
     if not binary:
         return None, "no_tool"
     command = [binary, "-hide_banner", "-nostdin", "-i", path]

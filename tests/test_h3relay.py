@@ -2079,6 +2079,154 @@ class NotifyClientTests(ApiTests):
                 patch.stop()
 
 
+class AuditFix1315Tests(Scratch):
+    """The 1.3.15 audit batch, one regression per fix.
+
+    - `_unique_prefix` never falls back to a name that is already taken;
+    - ffmpeg / ffprobe are found in a portable install's bundled folders;
+    - probing a candidate tail position costs one ffmpeg start, not two;
+    - a custom video saver node counts as a video output;
+    - deleting a finished chain with its outputs also clears its own tail folder,
+      unless another chain still starts from a picture inside it.
+    """
+
+    def test_unique_prefix_never_falls_back_to_a_taken_name(self):
+        from h3relay import api
+        records = [self.record("c0", count=1, numbering={"auto": True, "prefix": "proj"})]
+        records += [self.record("c%d" % index, count=1,
+                                numbering={"auto": True, "prefix": "proj-%d" % index})
+                    for index in range(2, 1000)]
+        with mock.patch.object(runner.RUNNER, "ordered", lambda: records):
+            self.assertEqual(api._unique_prefix("proj"), "proj-1000")
+
+    def test_a_portable_install_finds_its_bundled_ffmpeg(self):
+        from h3relay import frame
+        root = os.path.join(self.folder, "ComfyUI")
+        folder = os.path.join(root, "ffmpeg", "bin")
+        os.makedirs(folder)
+        binary = os.path.join(folder, "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+        with open(binary, "wb") as handle:
+            handle.write(b"x")
+        with mock.patch.object(frame.shutil, "which", lambda name: None), \
+                mock.patch.object(frame, "_comfy_root", lambda: root):
+            self.assertEqual(frame.find_tool("ffmpeg"), binary)
+            self.assertEqual(frame.find_tool("ffprobe"), "")
+
+    def test_an_explicit_override_is_used_before_the_bundled_folders(self):
+        from h3relay import frame
+        override = os.path.join(self.folder, "my-ffmpeg")
+        with open(override, "wb") as handle:
+            handle.write(b"x")
+        with mock.patch.object(frame.shutil, "which", lambda name: None), \
+                mock.patch.dict(os.environ, {"H3RELAY_FFMPEG": override}):
+            self.assertEqual(frame.find_tool("ffmpeg"), override)
+
+    def test_a_grey_sample_is_measured_without_starting_ffmpeg_again(self):
+        from h3relay import frame
+        sample = os.path.join(self.folder, "probe.gray")
+        with open(sample, "wb") as handle:
+            handle.write(bytes([100]) * (frame.SAMPLE * frame.SAMPLE))
+        with mock.patch.object(frame, "_run", side_effect=AssertionError("ffmpeg was started")):
+            self.assertAlmostEqual(frame._average_brightness(sample), 100.0, places=3)
+        self.assertEqual(frame._average_brightness(os.path.join(self.folder, "gone.gray")), -1.0)
+
+    def test_a_candidate_tail_position_costs_one_ffmpeg_start(self):
+        from h3relay import frame
+        video = os.path.join(self.out, "v.mp4")
+        with open(video, "wb") as handle:
+            handle.write(b"v")
+        calls = []
+
+        def grab(source, position, target, extra=()):
+            calls.append((position, list(extra)))
+            with open(target, "wb") as handle:
+                handle.write(bytes([100]) * (frame.SAMPLE * frame.SAMPLE))
+            return True
+
+        with mock.patch.object(frame, "duration_seconds", lambda path: 10.0), \
+                mock.patch.object(frame, "_grab", grab), \
+                mock.patch.object(runner.config, "BASE_DIR", self.folder):
+            report = frame.extract_tail(video, os.path.join(self.out, "tail.png"))
+
+        # The first candidate is bright: one grey probe, then the one final cut.
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][1], frame._GREY_SAMPLE)
+        self.assertAlmostEqual(report["atSeconds"], 9.85, places=3)
+
+    def test_a_custom_video_saver_counts_as_a_video_output(self):
+        self.assertTrue(graph.is_video_output(
+            {"class_type": "SaveVideoH264", "inputs": {"filename_prefix": "x"}}))
+        self.assertTrue(graph.is_video_output(
+            {"class_type": "VHS_VideoCombine", "inputs": {"filename_prefix": "x"}}))
+        self.assertFalse(graph.is_video_output(
+            {"class_type": "SaveImage", "inputs": {"filename_prefix": "x"}}))
+        self.assertFalse(graph.is_video_output(
+            {"class_type": "PreviewVideo", "inputs": {"filename_prefix": "x"}}))
+        self.assertFalse(graph.is_video_output(
+            {"class_type": "SaveAnimatedWEBP", "inputs": {"filename_prefix": "x"}}))
+        self.assertFalse(graph.is_video_output(
+            {"class_type": "SaveVideoH264", "inputs": {"video": ["1", 0]}}))
+
+    def _tail(self, chain_id="c1"):
+        folder = os.path.join(self.inp, "h3_tails", chain_id, "segment_001")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "v001.png")
+        with open(path, "wb") as handle:
+            handle.write(b"png")
+        return path
+
+    def _with_tail(self, case, chain_id="c1"):
+        record = store.save(self.record(chain_id, count=1))
+        case.records[chain_id] = record
+        record["state"] = store.DONE
+        record["segs"][0].update({
+            "state": runner.SEG_DONE,
+            "tailVersions": [{"id": "v001",
+                              "file": "h3_tails/%s/segment_001/v001.png" % chain_id}],
+        })
+        return record
+
+    def test_deleting_outputs_also_removes_this_chains_tail_folder(self):
+        case = self.case()
+        self._with_tail(case, "c1")
+        tail_png = self._tail("c1")
+
+        outcome = case.forget("c1", True)
+
+        self.assertTrue(outcome["removed"])
+        self.assertEqual(outcome["tailsRemoved"], 1)
+        self.assertFalse(os.path.exists(tail_png))
+        self.assertFalse(os.path.isdir(os.path.join(self.inp, "h3_tails", "c1")))
+
+    def test_deleting_only_the_record_keeps_the_tail_folder(self):
+        case = self.case()
+        self._with_tail(case, "c1")
+        tail_png = self._tail("c1")
+
+        outcome = case.forget("c1", False)
+
+        self.assertTrue(outcome["removed"])
+        self.assertEqual(outcome["tailsRemoved"], 0)
+        self.assertTrue(os.path.exists(tail_png))
+
+    def test_a_tail_folder_another_chain_branches_from_is_kept(self):
+        case = self.case()
+        self._with_tail(case, "c1")
+        other = self.record("c2", count=1)
+        other["branchStart"] = {"chainId": "c1", "segment": 1,
+                                "tail": "h3_tails/c1/segment_001/v001.png"}
+        case.records["c2"] = other
+        tail_png = self._tail("c1")
+
+        outcome = case.forget("c1", True)
+
+        self.assertTrue(outcome["removed"])
+        self.assertEqual(outcome["tailsRemoved"], 0)
+        self.assertTrue(os.path.exists(tail_png))
+        shared = [item for item in outcome["skipped"] if item["reason"] == "shared"]
+        self.assertEqual(shared[0]["chainId"], "c2")
+
+
 _PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02"
         b"\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01"
         b"\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82")

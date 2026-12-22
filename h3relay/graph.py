@@ -33,6 +33,16 @@ IMAGE_LOADERS = ("LoadImage", "LoadImageOutput")
 VIDEO_OUTPUTS = ("VHS_VideoCombine", "SaveVideo", "SaveWebM")
 IMAGE_OUTPUTS = ("SaveImage", "VHS_SaveImageS3", "SaveImageS3")
 
+# Custom saver nodes are recognised by what their class name says instead of a closed
+# list: a workflow built around a newer video saver (SaveVideoH264, a fork's
+# VideoCombine …) writes an .mp4 the engine can read, yet the old fixed list refused the
+# whole chain with "no video output". Names that say image / audio / preview / animated
+# are never read back as a video, and only a node with `filename_prefix` can be a saver.
+_VIDEO_NAME_WORDS = ("video", "movie", "webm", "mp4")
+_SAVE_NAME_WORDS = ("save", "combine", "export", "write", "encode", "output", "render")
+_NOT_VIDEO_NAME_WORDS = ("image", "audio", "sound", "preview", "load", "decode",
+                         "animated", "gif", "webp", "frame")
+
 # Nodes that turn pictures into the H3 conditioning. A tail frame that does not reach
 # one of these is a picture loaded for nobody: the segment runs, and starts from
 # whatever the graph already had.
@@ -89,11 +99,25 @@ def output_nodes(body: dict) -> list[dict]:
     return found
 
 
+def is_video_output(node: dict) -> bool:
+    """True when this node is a video saver the engine can pick a file back from."""
+    if not isinstance(node, dict):
+        return False
+    kind = str(node.get("class_type") or "").split("//")[0]
+    if kind in VIDEO_OUTPUTS:
+        return True
+    inputs = node.get("inputs")
+    if not isinstance(inputs, dict) or "filename_prefix" not in inputs:
+        return False
+    name = kind.lower()
+    if any(bad in name for bad in _NOT_VIDEO_NAME_WORDS):
+        return False
+    return any(word in name for word in _VIDEO_NAME_WORDS) and any(
+        word in name for word in _SAVE_NAME_WORDS)
+
+
 def _video_outputs(body: dict) -> list[dict]:
-    return [
-        node for node in output_nodes(body)
-        if str(node.get("class_type") or "").split("//")[0] in VIDEO_OUTPUTS
-    ]
+    return [node for node in output_nodes(body) if is_video_output(node)]
 
 
 def _image_slots(body: dict) -> list[tuple[str, str, dict]]:
@@ -182,7 +206,7 @@ def _reaches_video(body: dict, start: str) -> bool:
         node = body.get(target)
         if not isinstance(node, dict):
             continue
-        if str(node.get("class_type") or "").split("//")[0] in VIDEO_OUTPUTS:
+        if is_video_output(node):
             return True
     return False
 
@@ -228,8 +252,8 @@ def precheck(body: dict, index: int, start_image: str | None = None,
     videos = _video_outputs(body)
     if not videos:
         savers = ", ".join(sorted({str(node.get("class_type")) for node in output_nodes(body)}))
-        problems.append("no video output: this chain needs one of %s, and the graph only has %s"
-                        % (" / ".join(VIDEO_OUTPUTS), savers or "nothing"))
+        problems.append("no video output: this chain needs a video saver such as %s, and "
+                        "the graph only has %s" % (" / ".join(VIDEO_OUTPUTS), savers or "nothing"))
         return problems
     if len(videos) > 1:
         # Two savers both get the chain's prefix, so the chain would have two videos for
