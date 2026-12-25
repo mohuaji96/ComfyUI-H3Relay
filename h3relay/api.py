@@ -643,6 +643,10 @@ async def create_chain(request):
         return _bad("bad_project", "this chain needs a project name")
     numbering["prefix"] = _unique_prefix(project)
     numbering["auto"] = True
+    # One folder under output/ per project, named after it; the `-2` of a reused name
+    # comes along, so two projects never share a folder. Written down on the chain so
+    # its folder never changes under it afterwards.
+    numbering["folder"] = numbering["prefix"]
 
     record = store.new_record(
         chain_id, template_id, expected, steps, numbering, policy,
@@ -1456,6 +1460,10 @@ async def _draft_submit(request, draft_id: str):
     project = str(numbering.get("prefix") or "").strip() or store._chain_name(draft)
     numbering["prefix"] = _unique_prefix(project)
     numbering["auto"] = True
+    # One folder under output/ per project, named after it; the `-2` of a reused name
+    # comes along, so two projects never share a folder. Written down on the chain so
+    # its folder never changes under it afterwards.
+    numbering["folder"] = numbering["prefix"]
     record = store.new_record(chain_id, template_id, draft.get("templateHash") or "",
                               plan, numbering, dict(draft.get("policy") or {}))
     for key in ("title", "description", "defaults", "stitch", "parentChainId",

@@ -2227,6 +2227,145 @@ class AuditFix1315Tests(Scratch):
         self.assertEqual(shared[0]["chainId"], "c2")
 
 
+class ProjectFolder1316Tests(Scratch):
+    """One folder per project under output/, named after the project (1.3.16).
+
+    - a new chain writes its videos under `output/<project>/`, so the segments of one
+      project sit together instead of in the output root beside everything else;
+    - a chain accepted before 1.3.16 has no folder and stays flat, so no project moves
+      mid-run;
+    - a saver that was never seen to make a folder of the prefix keeps the flat name;
+    - deleting a project with its outputs also removes the folder, but only when empty.
+    """
+
+    def write(self, *parts, payload=b"v"):
+        path = os.path.join(*parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(payload)
+        return path
+
+    def submitted(self, ordered, prefix="我的连拍"):
+        from h3relay import api
+        open(os.path.join(self.inp, "a.png"), "wb").close()
+        added = []
+        with mock.patch.object(api.runner.RUNNER, "add",
+                               lambda record: added.append(record) or record), \
+                mock.patch.object(api.runner.RUNNER, "ensure_started", lambda: None), \
+                mock.patch.object(api.runner.RUNNER, "ordered", lambda: ordered):
+            response = asyncio.run(api.create_chain(ApiTests.Request({
+                "chainId": "c1", "templateId": "itv_h3_mobile_r2v", "segments": 1,
+                "plan": [{"prompt": "p1", "references": ["a.png"], "seed": 1}],
+                "numbering": {"prefix": prefix}})))
+        return response, added
+
+    def test_a_new_chain_is_filed_under_its_project_name(self):
+        response, added = self.submitted([])
+        self.assertEqual(response.status, 200, response.text)
+        numbering = added[0]["numbering"]
+        self.assertEqual(numbering["folder"], "我的连拍")
+        self.assertEqual(numbering["folder"], numbering["prefix"])
+
+    def test_a_reused_name_takes_its_suffix_into_the_folder_too(self):
+        response, added = self.submitted([{"numbering": {"prefix": "我的连拍"}}])
+        self.assertEqual(response.status, 200, response.text)
+        numbering = added[0]["numbering"]
+        self.assertEqual(numbering["prefix"], "我的连拍-2")
+        self.assertEqual(numbering["folder"], "我的连拍-2")
+
+    def test_a_template_chain_writes_into_its_project_folder(self):
+        record = self.record("c1", count=1,
+                             numbering={"auto": True, "prefix": "pp", "folder": "pp"})
+        built = self.case()._graph_for(record, 1)
+        savers = [node for node in built.values()
+                  if node.get("class_type") == "VHS_VideoCombine"]
+        self.assertEqual(savers[0]["inputs"]["filename_prefix"], "pp/pp_01")
+
+    def test_the_turbo_template_gets_the_folder_through_its_string_node(self):
+        record = self.record("c1", count=1, templateId="itv_h3_mobile_r2v_turbo",
+                             numbering={"auto": True, "prefix": "pp", "folder": "pp"})
+        built = self.case()._graph_for(record, 1)
+        self.assertEqual(built["73"]["inputs"]["value"], "pp/pp_01")
+
+    def test_a_chain_from_before_the_folder_stays_flat(self):
+        record = self.record("c1", count=1, numbering={"auto": True, "prefix": "pp"})
+        built = self.case()._graph_for(record, 1)
+        savers = [node for node in built.values()
+                  if node.get("class_type") == "VHS_VideoCombine"]
+        self.assertEqual(savers[0]["inputs"]["filename_prefix"], "pp_01")
+
+    def test_a_brought_graph_files_only_savers_that_make_a_folder(self):
+        record = self.record("c1", count=1,
+                             numbering={"auto": True, "prefix": "pp", "folder": "pp"})
+        record["plan"][0]["graph"] = {
+            "1": {"class_type": "VHS_VideoCombine", "inputs": {"filename_prefix": "x"}},
+            "2": {"class_type": "SaveVideoH264", "inputs": {"filename_prefix": "x"}},
+        }
+        built = self.case()._graph_for(record, 1)
+        self.assertEqual(built["1"]["inputs"]["filename_prefix"], "pp/pp_01")
+        self.assertEqual(built["2"]["inputs"]["filename_prefix"], "pp_01")
+
+    def test_a_video_in_the_project_folder_is_adopted_after_a_restart(self):
+        case = self.case()
+        record = store.save(self.record(
+            count=1, numbering={"auto": True, "prefix": "pp", "folder": "pp"}))
+        case.records[record["chainId"]] = record
+        seg = record["segs"][0]
+        seg.update({"state": runner.SEG_QUEUED, "attemptId": "a001"})
+        name = graph.segment_prefix(record["numbering"], 1, "a001") + "0001.mp4"
+        self.write(self.out, "pp", name)
+
+        self.assertTrue(case._adopt_from_disk(record, seg))
+
+        self.assertEqual(seg["videoSubfolder"], "pp")
+        self.assertEqual(seg["video"], "pp/" + name)
+
+    def test_deleting_a_project_with_its_outputs_takes_the_empty_folder(self):
+        case = self.case()
+        record = store.save(self.record(
+            count=1, numbering={"auto": True, "prefix": "pp", "folder": "pp"}))
+        case.records[record["chainId"]] = record
+        record["state"] = store.DONE
+        video = self.write(self.out, "pp", "pp_01_0001.mp4")
+        record["segs"][0].update({"state": runner.SEG_DONE, "video": "pp/pp_01_0001.mp4",
+                                  "videoName": "pp_01_0001.mp4", "videoSubfolder": "pp",
+                                  "videoType": "output"})
+
+        outcome = case.forget(record["chainId"], True)
+
+        self.assertTrue(outcome["removed"])
+        self.assertEqual(outcome["files"], ["pp/pp_01_0001.mp4"])
+        self.assertFalse(os.path.exists(video))
+        self.assertFalse(os.path.isdir(os.path.join(self.out, "pp")))
+
+    def test_a_folder_holding_anything_else_stays(self):
+        case = self.case()
+        record = store.save(self.record(
+            count=1, numbering={"auto": True, "prefix": "pp", "folder": "pp"}))
+        case.records[record["chainId"]] = record
+        record["state"] = store.DONE
+        self.write(self.out, "pp", "pp_01_0001.mp4")
+        kept = self.write(self.out, "pp", "mine.txt", payload=b"keep me")
+        record["segs"][0].update({"state": runner.SEG_DONE, "video": "pp/pp_01_0001.mp4",
+                                  "videoName": "pp_01_0001.mp4", "videoSubfolder": "pp",
+                                  "videoType": "output"})
+
+        outcome = case.forget(record["chainId"], True)
+
+        self.assertTrue(outcome["removed"])
+        self.assertTrue(os.path.exists(kept))
+        self.assertTrue(os.path.isdir(os.path.join(self.out, "pp")))
+
+    def test_a_folder_name_can_never_climb_out_of_output(self):
+        self.assertEqual(graph.project_folder({"folder": "../x"}), "x")
+        self.assertEqual(graph.project_folder({"folder": "a/b"}), "a_b")
+        self.assertEqual(graph.project_folder({"folder": "a\\b"}), "a_b")
+        record = self.record("c1", count=1,
+                             numbering={"auto": True, "prefix": "pp", "folder": "../evil"})
+        folder = self.case()._project_folder(record)
+        self.assertEqual(os.path.dirname(folder), os.path.realpath(self.out))
+
+
 _PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02"
         b"\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01"
         b"\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82")

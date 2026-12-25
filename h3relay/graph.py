@@ -33,6 +33,12 @@ IMAGE_LOADERS = ("LoadImage", "LoadImageOutput")
 VIDEO_OUTPUTS = ("VHS_VideoCombine", "SaveVideo", "SaveWebM")
 IMAGE_OUTPUTS = ("SaveImage", "VHS_SaveImageS3", "SaveImageS3")
 
+# Savers that turn the folder part of `folder/prefix` into a real subfolder of output/.
+# Both hand the prefix to ComfyUI's save-path helper, which splits the directory off; the
+# two built-in template savers are in this set. A saver outside it keeps the flat name, so a
+# third-party node that takes the prefix as a plain file name is never handed a slash.
+SUBFOLDER_SAVERS = frozenset({"VHS_VideoCombine", "SaveVideo"})
+
 # Custom saver nodes are recognised by what their class name says instead of a closed
 # list: a workflow built around a newer video saver (SaveVideoH264, a fork's
 # VideoCombine …) writes an .mp4 the engine can read, yet the old fixed list refused the
@@ -180,16 +186,18 @@ def _reaches_condition(body: dict, node_id: str) -> bool:
     return False
 
 
-def apply_prefix(body: dict, prefix: str) -> dict:
+def apply_prefix(body: dict, prefix: str, folder: str = "") -> dict:
     """Puts the chain's own prefix on every saver, the way the template path does.
 
     A caller-built graph keeps whatever prefix that caller left in it, so its files
     would be named after someone else's chain while the record says otherwise. The
-    number is not appended here — `segment_prefix` already carries it.
+    number is not appended here — `segment_prefix` already carries it. With a `folder`
+    the prefix becomes `folder/prefix` for the savers that make a subfolder of it;
+    any other saver keeps the plain prefix.
     """
     graph = copy.deepcopy(body)
     for node in output_nodes(graph):
-        node["inputs"]["filename_prefix"] = prefix
+        node["inputs"]["filename_prefix"] = placed_prefix(prefix, folder, node)
     return graph
 
 
@@ -389,6 +397,35 @@ def sanitize(raw: str, limit: int = 40) -> str:
     return cleaned[:limit]
 
 
+def project_folder(numbering: dict) -> str:
+    """The output subfolder this chain's videos are kept in, or "" for a flat chain.
+
+    Only chains accepted from 1.3.16 on carry `folder`. A chain that was already
+    running when the plugin was upgraded has none, so its remaining segments keep
+    landing beside its earlier ones instead of the project moving mid-run.
+    """
+    numbering = numbering or {}
+    raw = numbering.get("folder")
+    if not raw:
+        return ""
+    return sanitize(str(raw), limit=64)
+
+
+def placed_prefix(prefix: str, folder: str, node: dict | None = None) -> str:
+    """`folder/prefix` when this saver makes a subfolder of it, else the plain prefix.
+
+    The file name stays the chain's segment prefix in both cases, so finding a video
+    again by name and reading it back are unchanged; only the saver that understands
+    a directory gets one.
+    """
+    if not folder or not prefix:
+        return prefix
+    kind = str((node or {}).get("class_type") or "").split("//")[0]
+    if kind not in SUBFOLDER_SAVERS:
+        return prefix
+    return "%s/%s" % (folder, prefix)
+
+
 def segment_prefix(numbering: dict, index: int, attempt: str | None = None) -> str:
     """`h3_seq` + segment number, the same shape the phone writes.
 
@@ -443,7 +480,7 @@ def apply_resolution(graph: dict, binding: dict, params: dict) -> None:
 
 
 def apply_common(graph: dict, binding: dict, prompt: str, params: dict,
-                 seed, prefix: str) -> None:
+                 seed, prefix: str, folder: str = "") -> None:
     cell = binding["prompt"]
     _inputs(graph, cell[0])[cell[1]] = prompt
 
@@ -452,7 +489,13 @@ def apply_common(graph: dict, binding: dict, prompt: str, params: dict,
         _inputs(graph, cell[0])[cell[1]] = int(seed)
 
     cell = binding["prefix"]
-    _inputs(graph, cell[0])[cell[1]] = prefix
+    value = prefix
+    # In two templates the cell is the saver's own input; in the Turbo pair it is a string
+    # node the saver reads through a switch. Looking at the savers in the graph covers both.
+    if folder and any(str((node.get("class_type") or "")).split("//")[0] in SUBFOLDER_SAVERS
+                      for node in output_nodes(graph)):
+        value = "%s/%s" % (folder, prefix)
+    _inputs(graph, cell[0])[cell[1]] = value
 
     seconds = params.get("seconds")
     if seconds:
@@ -586,10 +629,10 @@ def drop_reference_audio(graph: dict, binding: dict) -> None:
 
 def build(template_id: str, prompt: str, params: dict, seed, prefix: str,
           start_image: str, references=None, segment: int = 1,
-          transition: str = TRANSITION_AUTO) -> dict:
+          transition: str = TRANSITION_AUTO, folder: str = "") -> dict:
     binding = templates.BINDINGS[template_id]
     graph = copy.deepcopy(templates.nodes(template_id))
     attach_start(graph, binding, start_image, references, segment, transition)
     drop_reference_audio(graph, binding)
-    apply_common(graph, binding, prompt, params, seed, prefix)
+    apply_common(graph, binding, prompt, params, seed, prefix, folder)
     return graph

@@ -111,6 +111,18 @@ def check_numbering() -> None:
     expect(graph.segment_prefix({"auto": False, "prefix": "run7"}, 3) == "run7", "numbering off")
     expect(graph.segment_prefix({"auto": True}, 2) == "h3_seq_02", "numbering default base")
     expect(graph.segment_prefix({"auto": True, "prefix": "a/b c"}, 1) == "a_b_c_01", "numbering sanitized")
+    # One folder per project: the folder rides along with the prefix, and only a saver
+    # that turns it into a directory gets it.
+    expect(graph.project_folder({"prefix": "pp", "folder": "pp"}) == "pp", "project folder")
+    expect(graph.project_folder({"prefix": "pp"}) == "", "flat chain before 1.3.16")
+    expect(graph.placed_prefix("pp_01", "pp", {"class_type": "VHS_VideoCombine"}) == "pp/pp_01",
+           "folder for a saver that makes one")
+    expect(graph.placed_prefix("pp_01", "pp", {"class_type": "SaveVideo"}) == "pp/pp_01",
+           "folder for the core saver")
+    expect(graph.placed_prefix("pp_01", "pp", {"class_type": "SaveVideoH264"}) == "pp_01",
+           "no folder for an unknown saver")
+    expect(graph.placed_prefix("pp_01", "", {"class_type": "VHS_VideoCombine"}) == "pp_01",
+           "flat when there is no folder")
 
 
 def function_body(text: str, name: str) -> str:
@@ -140,11 +152,14 @@ def check_no_deletion() -> None:
     `Runner.forget` also removes the chain's own tail folder (`input/h3_tails/<id>/`)
     when the caller asked for the outputs to go; it is reached only through
     `_tail_folder`, which pins the path to that one folder under the input directory.
+    The project's own output folder is removed the same way, with `os.rmdir` only, so it
+    can go only once it is already empty; `_project_folder` pins it to one level under
+    output/.
     """
     banned = re.compile(r"\bos\.remove\b|\bos\.unlink\b|\bshutil\.rmtree\b|\bos\.rmdir\b")
     allowed = {
         "store.py": ("def delete(", 2, None),
-        "runner.py": ("def forget(", 2, None),
+        "runner.py": ("def forget(", 3, None),
         "frame.py": ("def _drop(", 2, "def _drop("),
     }
     for root, _dirs, files in os.walk(PLUGIN):
@@ -174,6 +189,8 @@ def check_no_deletion() -> None:
                 forget = function_body(text, "forget")
                 expect("shutil.rmtree(" in forget and "_tail_folder(" in forget,
                        "runner.py deletes something other than its videos and own tail folder")
+                expect("os.rmdir(" in forget and "_project_folder(" in forget,
+                       "runner.py removes an output folder without pinning it to the chain's own")
 
 
 def check_panel() -> None:

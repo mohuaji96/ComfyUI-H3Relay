@@ -1362,6 +1362,9 @@ class Runner:
         # How this segment continues from the one before it. A chain that predates the
         # field, or says nothing, keeps the original rule: the previous last frame.
         transition = graph.transition_of(step)
+        # Every video of one project lands in one folder under output/. Chains accepted
+        # before 1.3.16 carry no folder and stay flat, so no project moves mid-run.
+        folder = graph.project_folder(record.get("numbering") or {})
 
         # A caller that brought its own workflow already decided the model, the LoRA
         # stack and every advanced scalar. Rebuilding from the bundled template would
@@ -1376,7 +1379,7 @@ class Runner:
             # ComfyUI as the literal string, so it is filled in or refused here.
             if index == 1:
                 start = step.get("startImage")
-                prepared = graph.apply_prefix(brought, prefix)
+                prepared = graph.apply_prefix(brought, prefix, folder)
                 if graph.has_placeholder(prepared):
                     if not start:
                         raise graph.PlanError(
@@ -1384,7 +1387,7 @@ class Runner:
                             "starting picture" % graph.TAIL_PLACEHOLDER)
                     return graph.inject_tail(prepared, start)
                 return prepared
-            prepared = graph.apply_prefix(brought, prefix)
+            prepared = graph.apply_prefix(brought, prefix, folder)
             if transition != graph.TRANSITION_AUTO:
                 # Its opening picture is already in the graph the phone painted: a
                 # manually cut frame, or none at all. Nothing is swapped in here.
@@ -1410,6 +1413,7 @@ class Runner:
             step.get("references") or [],
             index,
             transition,
+            folder,
         )
 
     async def _wait(self, record: dict, seg: dict) -> str | None:
@@ -2165,6 +2169,23 @@ class Runner:
                     return other_id
         return None
 
+    def _project_folder(self, record: dict) -> str | None:
+        """This chain's own folder directly under output/, fully resolved, or None.
+
+        Flat chains (accepted before 1.3.16, or a saver that leaves no folder) have none.
+        The check that the folder sits one level under output/ is what keeps this from
+        ever naming output/ itself or anything outside it.
+        """
+        folder = graph.project_folder(record.get("numbering") or {})
+        root = config.output_dir()
+        if not folder or not root:
+            return None
+        base = os.path.realpath(root)
+        path = os.path.realpath(os.path.join(base, folder))
+        if os.path.dirname(path) != base:
+            return None
+        return path
+
     def _tail_folder(self, chain_id: str) -> str | None:
         """This chain's own folder under `input/h3_tails/`, fully resolved, or None."""
         folder = config.input_dir()
@@ -2258,6 +2279,14 @@ class Runner:
                     removed.append(label)
                 except OSError as error:
                     skipped.append({"file": label, "reason": "in_use", "message": str(error)})
+            # The project's folder goes too once nothing is left in it: a kept file (shared
+            # with another chain, in use) leaves it non-empty and the folder stays.
+            folder = self._project_folder(record)
+            if folder and os.path.isdir(folder):
+                try:
+                    os.rmdir(folder)
+                except OSError:
+                    pass
         tails_removed = 0
         if delete_outputs:
             # The chain's own tail pictures: only ever written under input/h3_tails/<id>/
