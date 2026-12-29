@@ -115,6 +115,9 @@ def check_numbering() -> None:
     # that turns it into a directory gets it.
     expect(graph.project_folder({"prefix": "pp", "folder": "pp"}) == "pp", "project folder")
     expect(graph.project_folder({"prefix": "pp"}) == "", "flat chain before 1.3.16")
+    expect(graph.project_folder({"prefix": "pp", "folder": "剧/章/pp"}) == "剧/章/pp",
+           "nested project folder (1.3.17)")
+    expect(graph.project_folder({"folder": "a/b/c/d"}) == "a/b/c", "folder depth capped at three")
     expect(graph.placed_prefix("pp_01", "pp", {"class_type": "VHS_VideoCombine"}) == "pp/pp_01",
            "folder for a saver that makes one")
     expect(graph.placed_prefix("pp_01", "pp", {"class_type": "SaveVideo"}) == "pp/pp_01",
@@ -153,8 +156,8 @@ def check_no_deletion() -> None:
     when the caller asked for the outputs to go; it is reached only through
     `_tail_folder`, which pins the path to that one folder under the input directory.
     The project's own output folder is removed the same way, with `os.rmdir` only, so it
-    can go only once it is already empty; `_project_folder` pins it to one level under
-    output/.
+    and its empty parents can go only once they are already empty; `_project_folder`
+    pins the path inside output/, at most three levels deep (series/chapter/project).
     """
     banned = re.compile(r"\bos\.remove\b|\bos\.unlink\b|\bshutil\.rmtree\b|\bos\.rmdir\b")
     allowed = {

@@ -71,6 +71,9 @@ CAPABILITIES = (
     # bounds the wait, the segment timeout bounds the generating, and the summary says
     # which of the two the time went into (`spot`, `queuedSec`, `runningSec`).
     "splitTimers",
+    # `numbering` may carry seriesId/series/chapterId/chapter, and `folder` may name up
+    # to three levels (series/chapter/project) instead of one (1.3.17).
+    "seriesFolders",
 )
 # Parameter ranges. A caller that sends 0 or a negative width used to reach ComfyUI and
 # fail there, after a queue slot had already been spent on it.
@@ -429,6 +432,12 @@ async def create_chain(request):
     raw_prefix = numbering.get("prefix")
     if raw_prefix is not None and not isinstance(raw_prefix, str):
         return _bad("bad_numbering", "numbering.prefix must be a string")
+    # Where the chain sits in the phone's series/chapter tree (1.3.17). All optional:
+    # an older phone sends none and the chain stays one folder under output/.
+    for key in ("seriesId", "series", "chapterId", "chapter"):
+        value = numbering.get(key)
+        if value is not None and not isinstance(value, str):
+            return _bad("bad_numbering", "numbering.%s must be a string" % key)
 
     # Every segment carries its own wording, size, steps, seed and pictures. That is
     # how the phone queues them — a segment remembers the settings it was added with —
@@ -641,12 +650,11 @@ async def create_chain(request):
     project = str(numbering.get("prefix") or "").strip()
     if not project:
         return _bad("bad_project", "this chain needs a project name")
-    numbering["prefix"] = _unique_prefix(project)
     numbering["auto"] = True
-    # One folder under output/ per project, named after it; the `-2` of a reused name
-    # comes along, so two projects never share a folder. Written down on the chain so
-    # its folder never changes under it afterwards.
-    numbering["folder"] = numbering["prefix"]
+    # `剧集/章节/项目` for a project inside a chapter, one level `项目` for a standalone
+    # project or an older phone. Written down on the chain so its folder never changes
+    # under it afterwards.
+    _place_folder(numbering, project)
 
     record = store.new_record(
         chain_id, template_id, expected, steps, numbering, policy,
@@ -669,26 +677,96 @@ async def create_chain(request):
                   "queuePosition": _position(chain_id)})
 
 
-def _unique_prefix(raw: str) -> str:
-    """The project name, or the first free `name-2`, `name-3`… after it.
+def _free_name(base: str, taken: set) -> str:
+    """`base`, or the first free `base-2`, `base-3`… after it.
 
-    A reused name would put two chains under one label: the sidebar, the files and the
-    gallery would all treat them as the same project. The suffix keeps them apart
-    without asking the user to invent a new name.
+    No upper bound: a cap that ran out used to fall back to the bare `base`, which is
+    already taken — two chains would share one name and overwrite each other's files.
+    `taken` is finite, so this loop always terminates.
     """
-    taken = {store._chain_name(record) for record in runner.RUNNER.ordered()}
-    base = graph.sanitize(raw) or "h3"
     if base not in taken:
         return base
-    # No upper bound: a cap that ran out used to fall back to the bare `base`, which is
-    # already taken — two chains would share one name and overwrite each other's files.
-    # `taken` is finite, so this loop always terminates.
     index = 2
     while True:
         candidate = "%s-%d" % (base, index)
         if candidate not in taken:
             return candidate
         index += 1
+
+
+def _unique_prefix(raw: str) -> str:
+    """The project name, or the first free `name-2`, `name-3`… after it."""
+    taken = {store._chain_name(record) for record in runner.RUNNER.ordered()}
+    return _free_name(graph.sanitize(raw) or "h3", taken)
+
+
+def _folder_parts(record: dict) -> list:
+    """The folder levels a chain's videos live under, as a list of names.
+
+    A chain from 1.3.16 on records them in `numbering.folder`; an older one has only
+    its name and sits directly under output/, which is a single level.
+    """
+    raw = str((record.get("numbering") or {}).get("folder") or "")
+    parts = [piece for piece in raw.split("/") if piece]
+    if parts:
+        return parts
+    name = store._chain_name(record)
+    return [name] if name else []
+
+
+def _place_folder(numbering: dict, project: str) -> None:
+    """Writes `numbering["prefix"]` and `numbering["folder"]` for a new chain.
+
+    A project submitted from inside a chapter is filed under
+    `output/<series>/<chapter>/<project>/`; a standalone project, or one sent by an
+    older phone that names no series, stays one level under output/. Every level is
+    deduplicated against its siblings only (`name-2`, `name-3`…), so two same-named
+    projects in different chapters never push each other aside. A series or chapter is
+    recognised by its id, so renaming one in the phone never moves its folder.
+    """
+    series_id = str(numbering.get("seriesId") or "").strip()
+    series_name = str(numbering.get("series") or "").strip()
+    chapter_id = str(numbering.get("chapterId") or "").strip()
+    chapter_name = str(numbering.get("chapter") or "").strip()
+
+    rows = []
+    for record in runner.RUNNER.ordered():
+        number = record.get("numbering") or {}
+        rows.append((str(number.get("seriesId") or "").strip(),
+                     str(number.get("chapterId") or "").strip(),
+                     _folder_parts(record)))
+
+    base = graph.sanitize(project) or "h3"
+    if not series_id:
+        taken = {parts[0] for _, _, parts in rows if parts}
+        name = _free_name(base, taken)
+        numbering["prefix"] = name
+        numbering["folder"] = name
+        return
+
+    same_series = [parts for sid, _, parts in rows if sid == series_id and parts]
+    if same_series:
+        series_folder = same_series[0][0]
+    else:
+        taken = {parts[0] for _, _, parts in rows if parts}
+        series_folder = _free_name(graph.sanitize(series_name) or "series", taken)
+    levels = [series_folder]
+
+    if chapter_id:
+        same_chapter = [parts for sid, cid, parts in rows
+                        if sid == series_id and cid == chapter_id and len(parts) >= 2]
+        if same_chapter:
+            chapter_folder = same_chapter[0][1]
+        else:
+            taken = {parts[1] for _, _, parts in rows
+                     if len(parts) >= 2 and parts[0] == series_folder}
+            chapter_folder = _free_name(graph.sanitize(chapter_name) or "chapter", taken)
+        levels.append(chapter_folder)
+
+    taken = {parts[-1] for _, _, parts in rows if parts and parts[:-1] == levels}
+    name = _free_name(base, taken)
+    numbering["prefix"] = name
+    numbering["folder"] = "/".join(levels + [name])
 
 
 def _position(chain_id: str) -> int:
@@ -1458,12 +1536,9 @@ async def _draft_submit(request, draft_id: str):
 
     numbering = dict(draft.get("numbering") or {})
     project = str(numbering.get("prefix") or "").strip() or store._chain_name(draft)
-    numbering["prefix"] = _unique_prefix(project)
     numbering["auto"] = True
-    # One folder under output/ per project, named after it; the `-2` of a reused name
-    # comes along, so two projects never share a folder. Written down on the chain so
-    # its folder never changes under it afterwards.
-    numbering["folder"] = numbering["prefix"]
+    # Same folder rule as a chain submitted straight from the phone.
+    _place_folder(numbering, project)
     record = store.new_record(chain_id, template_id, draft.get("templateHash") or "",
                               plan, numbering, dict(draft.get("policy") or {}))
     for key in ("title", "description", "defaults", "stitch", "parentChainId",

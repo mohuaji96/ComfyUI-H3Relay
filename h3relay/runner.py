@@ -2170,19 +2170,22 @@ class Runner:
         return None
 
     def _project_folder(self, record: dict) -> str | None:
-        """This chain's own folder directly under output/, fully resolved, or None.
+        """This chain's own folder under output/, fully resolved, or None.
 
         Flat chains (accepted before 1.3.16, or a saver that leaves no folder) have none.
-        The check that the folder sits one level under output/ is what keeps this from
-        ever naming output/ itself or anything outside it.
+        Since 1.3.17 the folder may name up to three levels (series/chapter/project). The
+        check that it still lands inside output/ and has no more levels than that is what
+        keeps this from ever naming output/ itself or anything outside it.
         """
         folder = graph.project_folder(record.get("numbering") or {})
         root = config.output_dir()
         if not folder or not root:
             return None
+        if len(folder.split("/")) > graph.MAX_FOLDER_DEPTH:
+            return None
         base = os.path.realpath(root)
         path = os.path.realpath(os.path.join(base, folder))
-        if os.path.dirname(path) != base:
+        if path == base or not path.startswith(base + os.sep):
             return None
         return path
 
@@ -2280,13 +2283,21 @@ class Runner:
                 except OSError as error:
                     skipped.append({"file": label, "reason": "in_use", "message": str(error)})
             # The project's folder goes too once nothing is left in it: a kept file (shared
-            # with another chain, in use) leaves it non-empty and the folder stays.
+            # with another chain, in use) leaves it non-empty and the folder stays. A
+            # nested folder (series/chapter/project) is walked up the same way: a parent
+            # goes only once it is empty, and the walk stops before output/ itself.
             folder = self._project_folder(record)
-            if folder and os.path.isdir(folder):
+            root = os.path.realpath(config.output_dir() or "")
+            current = folder
+            while current and current != root and current.startswith(root + os.sep):
                 try:
-                    os.rmdir(folder)
+                    os.rmdir(current)
                 except OSError:
-                    pass
+                    break
+                parent = os.path.dirname(current)
+                if parent == current:
+                    break
+                current = parent
         tails_removed = 0
         if delete_outputs:
             # The chain's own tail pictures: only ever written under input/h3_tails/<id>/

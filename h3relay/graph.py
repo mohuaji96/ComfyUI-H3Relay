@@ -397,18 +397,29 @@ def sanitize(raw: str, limit: int = 40) -> str:
     return cleaned[:limit]
 
 
+MAX_FOLDER_DEPTH = 3
+
+
 def project_folder(numbering: dict) -> str:
     """The output subfolder this chain's videos are kept in, or "" for a flat chain.
 
     Only chains accepted from 1.3.16 on carry `folder`. A chain that was already
     running when the plugin was upgraded has none, so its remaining segments keep
     landing beside its earlier ones instead of the project moving mid-run.
+
+    Since 1.3.17 the folder names up to three levels — series, chapter, project — and
+    each level is sanitised on its own, so a slash inside one name can never add a
+    level the phone did not ask for.
     """
     numbering = numbering or {}
     raw = numbering.get("folder")
     if not raw:
         return ""
-    return sanitize(str(raw), limit=64)
+    parts = [sanitize(piece) for piece in str(raw).split("/")]
+    parts = [piece for piece in parts if piece]
+    if not parts:
+        return ""
+    return "/".join(parts[:MAX_FOLDER_DEPTH])
 
 
 def placed_prefix(prefix: str, folder: str, node: dict | None = None) -> str:

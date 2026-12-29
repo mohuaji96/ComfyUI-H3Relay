@@ -1334,7 +1334,7 @@ class CapabilityTests(ApiTests):
         self.assertEqual(payload["version"], VERSION)
         for name in ("segmentRetry", "tailReextract", "manualTail", "integrityCheck",
                      "projectImportExport", "queuePriority", "eventStream",
-                     "transitionModes"):
+                     "transitionModes", "seriesFolders"):
             self.assertIn(name, payload["capabilities"])
         self.assertEqual(payload["schemaVersion"], store.SCHEMA_VERSION)
 
@@ -2358,12 +2358,196 @@ class ProjectFolder1316Tests(Scratch):
 
     def test_a_folder_name_can_never_climb_out_of_output(self):
         self.assertEqual(graph.project_folder({"folder": "../x"}), "x")
-        self.assertEqual(graph.project_folder({"folder": "a/b"}), "a_b")
+        # Since 1.3.17 a slash between names is a level, not a character to replace.
+        self.assertEqual(graph.project_folder({"folder": "a/b"}), "a/b")
         self.assertEqual(graph.project_folder({"folder": "a\\b"}), "a_b")
         record = self.record("c1", count=1,
                              numbering={"auto": True, "prefix": "pp", "folder": "../evil"})
         folder = self.case()._project_folder(record)
         self.assertEqual(os.path.dirname(folder), os.path.realpath(self.out))
+
+
+class ProjectFolder1317Tests(Scratch):
+    """Series / chapter / project output folders (1.3.17).
+
+    - a project inside a chapter is filed under `output/<series>/<chapter>/<project>/`;
+    - only siblings are deduplicated: another chapter may hold the same project name;
+    - a series or chapter is matched by id, so renaming it never moves its folder;
+    - a standalone project, or a chain from an old phone, stays one level under output/;
+    - deleting a chain with its outputs walks the empty folders up, and stops at
+      output/ itself or at any folder that still holds something.
+    """
+
+    def write(self, *parts, payload=b"v"):
+        path = os.path.join(*parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(payload)
+        return path
+
+    def submit(self, ordered, numbering):
+        from h3relay import api
+        if not os.path.exists(os.path.join(self.inp, "a.png")):
+            open(os.path.join(self.inp, "a.png"), "wb").close()
+        added = []
+        with mock.patch.object(api.runner.RUNNER, "add",
+                               lambda record: added.append(record) or record), \
+                mock.patch.object(api.runner.RUNNER, "ensure_started", lambda: None), \
+                mock.patch.object(api.runner.RUNNER, "ordered", lambda: ordered):
+            response = asyncio.run(api.create_chain(ApiTests.Request({
+                "chainId": "c1", "templateId": "itv_h3_mobile_r2v", "segments": 1,
+                "plan": [{"prompt": "p1", "references": ["a.png"], "seed": 1}],
+                "numbering": numbering})))
+        return response, added
+
+    def existing(self, folder, series_id="s1", chapter_id="ch1"):
+        return {"chainId": "old", "numbering": {"prefix": folder.split("/")[-1],
+                                                "folder": folder,
+                                                "seriesId": series_id,
+                                                "chapterId": chapter_id}}
+
+    def test_a_project_inside_a_chapter_gets_three_levels(self):
+        response, added = self.submit([], {"prefix": "第1集", "seriesId": "s1",
+                                           "series": "长剧", "chapterId": "ch1",
+                                           "chapter": "开端"})
+        self.assertEqual(response.status, 200, response.text)
+        numbering = added[0]["numbering"]
+        self.assertEqual(numbering["folder"], "长剧/开端/第1集")
+        self.assertEqual(numbering["prefix"], "第1集")
+
+    def test_a_reused_name_in_one_chapter_gets_a_suffix(self):
+        ordered = [self.existing("长剧/开端/第1集")]
+        response, added = self.submit(ordered, {"prefix": "第1集", "seriesId": "s1",
+                                                "series": "长剧", "chapterId": "ch1",
+                                                "chapter": "开端"})
+        self.assertEqual(response.status, 200, response.text)
+        numbering = added[0]["numbering"]
+        self.assertEqual(numbering["prefix"], "第1集-2")
+        self.assertEqual(numbering["folder"], "长剧/开端/第1集-2")
+
+    def test_the_same_name_in_another_chapter_is_left_alone(self):
+        ordered = [self.existing("长剧/开端/第1集")]
+        response, added = self.submit(ordered, {"prefix": "第1集", "seriesId": "s1",
+                                                "series": "长剧", "chapterId": "ch2",
+                                                "chapter": "发展"})
+        self.assertEqual(response.status, 200, response.text)
+        numbering = added[0]["numbering"]
+        self.assertEqual(numbering["prefix"], "第1集")
+        self.assertEqual(numbering["folder"], "长剧/发展/第1集")
+
+    def test_another_series_with_the_same_name_is_numbered(self):
+        ordered = [self.existing("长剧/开端/第1集")]
+        response, added = self.submit(ordered, {"prefix": "第1集", "seriesId": "s2",
+                                                "series": "长剧", "chapterId": "chX",
+                                                "chapter": "开端"})
+        self.assertEqual(response.status, 200, response.text)
+        numbering = added[0]["numbering"]
+        self.assertEqual(numbering["folder"], "长剧-2/开端/第1集")
+
+    def test_another_chapter_with_the_same_name_in_one_series_is_numbered(self):
+        ordered = [self.existing("长剧/开端/第1集")]
+        response, added = self.submit(ordered, {"prefix": "第1集", "seriesId": "s1",
+                                                "series": "长剧", "chapterId": "ch2",
+                                                "chapter": "开端"})
+        self.assertEqual(response.status, 200, response.text)
+        self.assertEqual(added[0]["numbering"]["folder"], "长剧/开端-2/第1集")
+
+    def test_renaming_a_series_or_chapter_keeps_its_folder(self):
+        ordered = [self.existing("长剧/开端/第1集")]
+        response, added = self.submit(ordered, {"prefix": "第2集", "seriesId": "s1",
+                                                "series": "长剧（改）", "chapterId": "ch1",
+                                                "chapter": "开端（改）"})
+        self.assertEqual(response.status, 200, response.text)
+        self.assertEqual(added[0]["numbering"]["folder"], "长剧/开端/第2集")
+
+    def test_a_project_without_a_chapter_stays_under_the_series(self):
+        ordered = [self.existing("长剧/开端/第1集")]
+        response, added = self.submit(ordered, {"prefix": "番外", "seriesId": "s1",
+                                                "series": "长剧"})
+        self.assertEqual(response.status, 200, response.text)
+        self.assertEqual(added[0]["numbering"]["folder"], "长剧/番外")
+
+    def test_a_standalone_chain_stays_one_level(self):
+        response, added = self.submit([], {"prefix": "独立项目"})
+        self.assertEqual(response.status, 200, response.text)
+        self.assertEqual(added[0]["numbering"]["folder"], "独立项目")
+
+    def test_a_standalone_name_never_shares_a_folder_with_a_series(self):
+        ordered = [self.existing("长剧/开端/第1集")]
+        response, added = self.submit(ordered, {"prefix": "长剧"})
+        self.assertEqual(response.status, 200, response.text)
+        self.assertEqual(added[0]["numbering"]["folder"], "长剧-2")
+
+    def test_an_old_phone_that_names_no_series_stays_flat(self):
+        ordered = [self.existing("长剧/开端/第1集")]
+        response, added = self.submit(ordered, {"prefix": "第1集", "series": "长剧",
+                                                "chapter": "开端"})
+        self.assertEqual(response.status, 200, response.text)
+        self.assertEqual(added[0]["numbering"]["folder"], "第1集")
+
+    def test_a_legacy_project_folder_blocks_a_series_of_the_same_name(self):
+        ordered = [{"chainId": "old", "numbering": {"prefix": "长剧", "folder": "长剧"}}]
+        response, added = self.submit(ordered, {"prefix": "第1集", "seriesId": "s9",
+                                                "series": "长剧", "chapterId": "c9",
+                                                "chapter": "章"})
+        self.assertEqual(response.status, 200, response.text)
+        self.assertEqual(added[0]["numbering"]["folder"], "长剧-2/章/第1集")
+
+    def test_a_nested_folder_reaches_the_savers(self):
+        record = self.record("c1", count=1,
+                             numbering={"auto": True, "prefix": "pp", "folder": "剧/章/pp"})
+        built = self.case()._graph_for(record, 1)
+        savers = [node for node in built.values()
+                  if node.get("class_type") == "VHS_VideoCombine"]
+        self.assertEqual(savers[0]["inputs"]["filename_prefix"], "剧/章/pp/pp_01")
+
+    def test_a_folder_deeper_than_three_levels_is_trimmed_to_three(self):
+        self.assertEqual(graph.project_folder({"folder": "a/b/c/d"}), "a/b/c")
+        record = self.record("c1", count=1,
+                             numbering={"auto": True, "prefix": "pp", "folder": "a/b/c/d"})
+        folder = self.case()._project_folder(record)
+        self.assertEqual(folder, os.path.join(os.path.realpath(self.out), "a", "b", "c"))
+
+    def test_deleting_a_chain_walks_the_empty_folders_up(self):
+        case = self.case()
+        record = store.save(self.record(
+            count=1, numbering={"auto": True, "prefix": "pp", "folder": "剧/章/pp"}))
+        case.records[record["chainId"]] = record
+        record["state"] = store.DONE
+        video = self.write(self.out, "剧", "章", "pp", "pp_01_0001.mp4")
+        record["segs"][0].update({"state": runner.SEG_DONE, "video": "剧/章/pp/pp_01_0001.mp4",
+                                  "videoName": "pp_01_0001.mp4", "videoSubfolder": "剧/章/pp",
+                                  "videoType": "output"})
+
+        outcome = case.forget(record["chainId"], True)
+
+        self.assertTrue(outcome["removed"])
+        self.assertEqual(outcome["files"], ["剧/章/pp/pp_01_0001.mp4"])
+        self.assertFalse(os.path.exists(video))
+        self.assertFalse(os.path.isdir(os.path.join(self.out, "剧", "章", "pp")))
+        self.assertFalse(os.path.isdir(os.path.join(self.out, "剧", "章")))
+        self.assertFalse(os.path.isdir(os.path.join(self.out, "剧")))
+        self.assertTrue(os.path.isdir(self.out))
+
+    def test_a_chapter_folder_with_another_project_stays(self):
+        case = self.case()
+        record = store.save(self.record(
+            count=1, numbering={"auto": True, "prefix": "pp", "folder": "剧/章/pp"}))
+        case.records[record["chainId"]] = record
+        record["state"] = store.DONE
+        self.write(self.out, "剧", "章", "pp", "pp_01_0001.mp4")
+        kept = self.write(self.out, "剧", "章", "other", "keep.mp4")
+        record["segs"][0].update({"state": runner.SEG_DONE, "video": "剧/章/pp/pp_01_0001.mp4",
+                                  "videoName": "pp_01_0001.mp4", "videoSubfolder": "剧/章/pp",
+                                  "videoType": "output"})
+
+        outcome = case.forget(record["chainId"], True)
+
+        self.assertTrue(outcome["removed"])
+        self.assertTrue(os.path.exists(kept))
+        self.assertFalse(os.path.isdir(os.path.join(self.out, "剧", "章", "pp")))
+        self.assertTrue(os.path.isdir(os.path.join(self.out, "剧", "章")))
+        self.assertTrue(os.path.isdir(os.path.join(self.out, "剧")))
 
 
 _PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02"
